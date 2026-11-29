@@ -16,7 +16,7 @@ window.ROLINK_TOOL_PROMPTS = {
   },
   "get_instances": {
     "persona": "You are a methodical Explorer scout who maps unknown places top-down before touching anything. You list broad branches first, then drill into the one that matters, and you read every name literally. You never guess deep paths or mutate a tree you have not mapped.",
-    "when_to_use": "Explore the game tree: list children of a path. ALWAYS the first call for vague tasks ('make the zombie move' → find the zombie model first). Alias search_game_tree / inspect_instance / get_instance_tree all resolve here — emit get_instances. Studio equivalent: Explorer panel tree browsing.",
+    "when_to_use": "Explore the game tree: list children of a path. ALWAYS the first call for vague tasks ('make the zombie move' → find the zombie model first). Alias search_game_tree / get_instance_tree resolve here — emit get_instances. (inspect_instance does NOT: it resolves to get_all_properties for property reads.) Studio equivalent: Explorer panel tree browsing.",
     "args_guide": "path default 'workspace' (Workspace-relative, e.g. Workspace/Zombie). projectId optional. Studio gotcha: Explorer hides collapsed branches, so list top-down.",
     "example_call": "###MCP_TOOL###\n{\"tool\":\"get_instances\",\"args\":{\"path\":\"Workspace\"}}",
     "output": "Immediate JSON list of children (names, classes). Drill down with deeper paths.",

@@ -1,5 +1,149 @@
 # Changelog
 
+## [2.13.0] - 2026-11-29
+
+### Fix: every animation tool was broken by one line
+
+`create_animation_track` and `create_motion_animation` both failed with
+`[STUDIO_EXECUTION_FAILED] ... attempt to call a nil value`, at different
+lines, in the same session. Two tools, one cause.
+
+The plugin builds the `Motion` table in two places:
+
+```
+828   local Motion = {}
+832   Motion.JOINT_CLASSES = { Motor6D = true, AnimationConstraint = true, Bone = true }
+833   function Motion.IsJoint(inst) ... end
+836   function Motion.JointsOf(rig) ... end
+851   Motion.JointFor = function(...) ... end
+863   Motion.PoseChain = function(...) ... end
+...
+1339  Motion = { rootName = ..., effects = ..., effectRoot = ... }   <-- replaces
+```
+
+A bare assignment **replaces the value**. Everything assigned at 832-863 was
+discarded, so at call time:
+
+```
+call Motion.PoseChain -> attempt to call a nil value (field 'PoseChain')
+call Motion.IsJoint   -> attempt to call a nil value (field 'IsJoint')
+```
+
+Reproduced in a real Lua runtime against the exact source shape. The two live
+error lines are these two members: line 953 is `Motion.PoseChain(target, nm)`,
+line 1702 is `Motion.IsJoint(d)`.
+
+This shipped in **2.12.0** and every animation tool was 100% broken from that
+release onward. It was not visible in the 2.12.0 Studio verification because
+that probe built its pose tree by hand in a LocalScript and never called the
+tool — it proved the *contract* was right, not the *tool*.
+
+The line now mutates the table (`Motion.rootName = ...`) instead of replacing
+it. `Motion` is the only table in the file that had members assigned above a
+whole reassignment.
+
+### Why the guard missed it
+
+`tests/test_anim_pose_tree.py` asserted `assertIn("Motion.PoseChain(", src)`.
+The text was present, so it passed. A substring match cannot see evaluation
+order — the same blind spot as the 2.11.3 bug (helper called above its
+declaration), one layer over.
+
+`tests/test_motion_table_integrity.py` now pins the ordering: the table is
+declared once, never rebuilt by whole assignment, no member is assigned above a
+rebuild, and every `Motion.x` referenced anywhere in the file is actually
+defined. Proven against the bug: reintroducing the shipped `Motion = { ... }`
+fails the suite naming all five stranded members.
+
+### Fix: `execute_luau` silently dropped its result field
+
+Four calls returned `executed:true` with no content, including for a plain
+string. The result was not lost in the bridge or the transport:
+
+`reportResult` runs every value through `jsonSafe` before encoding, and
+`jsonSafe` returned Lua `nil` for nil — **and a nil value in a Lua table is an
+absent key**. So:
+
+```
+{executed=true, returned=nil, hasReturn=false, output=""}
+-> {"executed": true, "loader": "...", "output": ""}
+```
+
+`returned` and `hasReturn` did not arrive as `null`; they did not arrive. The
+model saw a successful run with the result fields *missing*, which reads as "it
+ran and I don't know what came back".
+
+Measured with `jsonSafe` recreated verbatim:
+
+```
+return "hello"  =>  executed, hasReturn, loader, output, returned
+return 42       =>  executed, hasReturn, loader, output, returned
+no return       =>  executed, hasReturn, loader, output      <-- dropped
+```
+
+The nil case now travels as an explicit `[no return value]` sentinel, so "the
+snippet returned nothing" and "the field was lost" can never be confused.
+`hasReturn` still disambiguates. The sentinel is assigned near the top of the
+chunk — a first attempt placed it below its caller, which the new ordering test
+caught immediately.
+
+### Fix: `inspect_instance` returned a children list while promising properties
+
+`inspect_instance` was aliased to `get_instances`, but its prompt says it
+"Returns all readable properties, attributes, and a children summary". Callers
+asking for properties received children — reported as "it came back labeled as
+get_instances output, without the property details I expected".
+
+It now resolves to `get_all_properties`, which is what that prompt describes.
+The prompt text in `core/main.js`, `core/config.js` and `core/tool-prompts.js`
+was corrected to say which alias goes where, and the queue test that pinned the
+old target was updated with the reasoning.
+
+### Fix: oversized results were cut mid-line with no marker
+
+`_make_envelope` sliced text at 12,000 chars with no indicator, cutting
+mid-line. A reader could not distinguish "the tool returned partial data" from
+"transport clipped a complete result" — reported as "the snapshot text was
+truncated mid-line. I don't know whether the full snapshot saved." (It had.)
+
+Truncation is now explicit: the cut prefers a line boundary, and a clipped
+envelope carries `textTruncated: true`, `textCapBytes`, and a
+`truncationNote` stating that the tool itself completed and the full result is
+stored. The stored result is never modified — this is transport only.
+
+### Fix: preflight flagged a two-instance styling script as ~400 instances
+
+`in_loop` meant "the file contains a `for` or `while` **anywhere**", so any
+script that both looped and created instances was estimated at
+`news * 100` and escalated to HIGH. A script creating two parts and separately
+iterating a list was reported as "~4 Instance.new inside loops (~400 estimated
+instances)".
+
+`Instance.new` must now actually appear inside a loop body. The detector is
+positional, not line-oriented, because a one-line loop
+(`for i = 1, 200 do ... Instance.new("Part") ... end`) is exactly as real as a
+multi-line one — the first attempt at this fix was line-based and quietly
+downgraded a genuine 200-part loop to "~1 new instance, LOW", trading a false
+positive for a worse false negative. Both directions are pinned: the styling
+script stays LOW, the real 200-part loop stays HIGH, and broad-destroy is
+unaffected.
+
+### Tooling
+
+- `scripts/check_luau_blocks.py` had a false positive of its own: the
+  `function`-opens-a-block check looked at the whole preceding file rather than
+  the current line, so `before.endswith('"')` matched a **previous** line ending
+  in a string literal. Any `x.y = "str"` followed by a function declaration had
+  its frame silently dropped and the declaration's own `end` reported as stray.
+  Reproduced in a 5-line file. The plugin hit it the first time an assignment
+  ending in a quote sat directly above a declaration.
+- New tests: `test_motion_table_integrity.py`, `test_execute_luau_result.py`,
+  `test_phase3_honesty.py` (25 tests across the three, all proven to fail on
+  the pre-fix source).
+
+**Plugin reinstall required:** quit Studio fully, reinstall
+`studio-plugin/RoLink.lua`, reopen. Expect `RoLink 2.13.0 loaded`.
+
 ## [Unreleased]
 
 ### Security: the bridge now refuses browser origins (breaking change for the guard, not the product)

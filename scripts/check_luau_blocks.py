@@ -131,7 +131,21 @@ def check(path, max_line=MAX_LINE_DEFAULT, max_chunk_locals=MAX_CHUNK_LOCALS_DEF
             # `function` is only a block opener as a declaration or anonymous
             # function expression. When it is a plain identifier (table key,
             # field, variable) it opens nothing.
-            before = src[:col].rstrip()
+            #
+            # The check must look at what is on THIS LINE before the keyword,
+            # not at the whole preceding file: `before.endswith('"')` matched a
+            # PREVIOUS line ending in a string literal, so any
+            # `x.y = "str"` followed by `function f()` had its frame silently
+            # dropped and the declaration's own `end` was reported as stray.
+            # Verified against a 5-line file; the plugin hit it the first time
+            # an assignment ending in a quote sat directly above a declaration.
+            line_start = src.rfind("\n", 0, col) + 1
+            before = src[line_start:col].rstrip()
+            if not before:
+                # Keyword at column 0 of its line: always a declaration.
+                push("function", ln)
+                prev_word = word
+                continue
             if before.endswith(".") or before.endswith('"') or before.endswith("'"):
                 continue
             if before.endswith("=") or before.endswith(","):
