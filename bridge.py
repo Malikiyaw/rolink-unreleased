@@ -76,7 +76,7 @@ def _enable_ansi_colors():
 HOST = "127.0.0.1"
 # Keep in sync with rolink-extension/manifest.json "version" - printed at
 # startup so a user's terminal output alone tells us which build they're on.
-BRIDGE_VERSION = "2.12.0"
+BRIDGE_VERSION = "2.13.0"
 PORT = int(os.environ.get("ROLINK_BRIDGE_PORT", os.environ.get("RL_BRIDGE_PORT", "17613")))
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "config.json")
@@ -2858,6 +2858,55 @@ def _local_batch_queue(args, timeout):
     return {"ok": False, "kind": "execution_error", "error_code": "TX_ROLLBACK",
             "error": json.dumps(body), "verification": verify}
 
+_LOOP_OPEN = re.compile(r"\b(?:for|while)\b")
+
+
+def _instance_new_in_loop(clean_src):
+    """True when an `Instance.new(` call sits inside a for/while body.
+
+    Positional, not line-oriented: a one-line loop
+    (`for i = 1, 200 do ... Instance.new("Part") ... end`) is exactly as real
+    as a multi-line one, and the line-based version missed it - which turned a
+    200-part loop into "~1 new instance, LOW risk" (a false negative in the
+    other direction from the bug this replaced).
+
+    Depth is tracked from block openers/closers found at word boundaries, and
+    a hit is reported only when the Instance.new appears while at least one
+    loop is open. `if`/`function` bodies inside a loop still count, because the
+    loop is still open.
+    """
+    depth = 0
+    loop_open_depths = []
+    # Token stream of openers/closers and Instance.new positions, in order.
+    events = []
+    for match in re.finditer(r"\b(for|while|do|if|then|function|end|until)\b|instance\.new\s*\(", clean_src, re.I):
+        events.append((match.start(), match.group(0).lower()))
+    pending_loop = False
+    for _, token in events:
+        if token in ("for", "while"):
+            pending_loop = True
+        elif token == "do":
+            if pending_loop:
+                depth += 1
+                loop_open_depths.append(depth)
+                pending_loop = False
+            else:
+                depth += 1
+        elif token in ("if", "function"):
+            # Their body opens at `then` / immediately; both are nested bodies
+            # that an `end` will close. Tracked loosely: only matters for
+            # knowing how far an `end` unwinds, and loops are what we gate on.
+            pass
+        elif token == "end":
+            if loop_open_depths and loop_open_depths[-1] == depth:
+                loop_open_depths.pop()
+            depth = max(0, depth - 1)
+        elif token.startswith("instance.new"):
+            if loop_open_depths:
+                return True
+    return False
+
+
 def _luau_preflight(code):
     """Mirror of mcp-server validateLuau for the WS path (no Node needed).
 
@@ -3094,7 +3143,12 @@ def _luau_risk(code):
     # — Mass creation (loop-aware: one Instance.new inside a 200-iteration
     # loop is ~200 parts, not ~1) —
     news = count(r"instance\.new\s*\(")
-    in_loop = news > 0 and ("for " in low or "while " in low)
+    # `in_loop` used to mean "the file contains a for/while SOMEWHERE", so any
+    # script that both looped and created instances was estimated at
+    # news * 100 and escalated to HIGH. A styling script that creates two
+    # parts and separately iterates a list reported "~400 estimated instances".
+    # Now the Instance.new must actually appear inside a loop body.
+    in_loop = news > 0 and _instance_new_in_loop(clean)
     bounds = []
     for m in _re.finditer(r"for\s+\w+\s*=\s*[^,]+,\s*(\d+)", low):
         try:
@@ -5943,14 +5997,54 @@ def _queue_new_id():
         return f"rl_{int(time.time() * 1000) % 1000000:06d}_{_rnd.randrange(36**4, 36**5):04x}"
 
 
+# Transport cap for a terminal envelope's text. Kept as a named constant so the
+# truncation is reported rather than silent (see _cap_text).
+ENVELOPE_TEXT_CAP = 12000
+
+
+def _cap_text(text, cap):
+    """(possibly-clipped text, was_truncated).
+
+    Cuts on a line boundary when one is available near the cap, so the reader
+    never gets half a line, and always signals the cut. Never mutates the
+    stored result - this is transport only.
+    """
+    if text is None:
+        return "", False
+    if len(text) <= cap:
+        return text, False
+    window = text[:cap]
+    newline = window.rfind("\n")
+    # Only honour the line break if it does not throw away a large tail.
+    if newline > cap * 0.75:
+        window = window[:newline]
+    return window, True
+
+
 def _make_envelope(tool, cid, status, t0, result=None, code=None, message=None):
     """Terminal ExecutionEnvelope dict. Always includes ok/text for back-compat."""
     dur = int((time.time() - t0) * 1000)
     if status == "success":
         text = result if isinstance(result, str) else json.dumps(result, default=str)
-        return {"ok": True, "tool": tool, "executionId": cid, "status": "success",
-                "durationMs": dur, "text": (text or "")[:12000], "images": [],
-                "verification": {"checked": False}}
+        text, truncated = _cap_text(text, ENVELOPE_TEXT_CAP)
+        env = {"ok": True, "tool": tool, "executionId": cid, "status": "success",
+               "durationMs": dur, "text": text, "images": [],
+               "verification": {"checked": False}}
+        if truncated:
+            # A silent mid-line cut is indistinguishable from a tool that
+            # returned partial data. take_snapshot was reported as "output was
+            # truncated mid-line, I don't know whether the full snapshot
+            # saved" - the answer is that the SNAPSHOT saved fine and only the
+            # envelope was clipped, which the reader had no way to know.
+            env["textTruncated"] = True
+            env["textCapBytes"] = ENVELOPE_TEXT_CAP
+            env["truncationNote"] = (
+                "text was clipped at %d chars for transport. The tool itself "
+                "completed and its result is stored in full; re-request with a "
+                "narrower scope (or read the specific path) to see the rest."
+                % ENVELOPE_TEXT_CAP
+            )
+        return env
     kind = "timeout" if status == "timeout" else ("plugin_offline" if code == "PLUGIN_OFFLINE" else "execution_error")
     if code == "STUCK_EXECUTION":
         kind = "stuck-execution"
@@ -6248,7 +6342,11 @@ _TOOL_ALIASES = {
     "collab_broadcast": "session_users",
     "get_instance_tree": "get_instances",
     "search_scripts": "script_search",
-    "inspect_instance": "get_instances",
+    # inspect_instance promises "all readable properties, attributes and a
+    # children summary" in its prompt, but pointed at get_instances, which
+    # returns CHILDREN. Callers got a children list labelled as property
+    # inspection. get_all_properties is the tool that prompt describes.
+    "inspect_instance": "get_all_properties",
     "heal_code": "refactor_code",
     "rollback_list": "rollback",
 }

@@ -407,9 +407,9 @@ If no answer to your commands ever arrives, just tell me plainly and we'll stop 
       "To CREATE a script: set className (Script/LocalScript/ModuleScript) and make the first edit old_string:\"\" with the full initial source. " +
       "datamodel_type must be \"Edit\".",
     inspect_instance:
-      "Path is dot-notation and case-insensitive, e.g. 'Workspace.Model.Part'. Returns all readable properties, attributes, " +
-      "and a children summary (not the children's properties - inspect them separately). If several instances share the path, " +
-      "up to 20 matches are returned. Use this to read exact property names/values before editing them with execute_luau.",
+      "Path is dot-notation and case-insensitive, e.g. 'Workspace.Model.Part'. Returns the instance's readable properties and " +
+      "attributes (resolves to get_all_properties). For a children list use get_instances instead - it is a different tool. " +
+      "Use this to read exact property names/values before editing them with execute_luau.",
     script_read:
       "Reads the WHOLE script by default with line numbers (LINE→CONTENT). Use it before multi_edit so your old_string " +
       "matches exactly. target_file is a full dot-path; it never creates a script (use search/grep first to find the path).",

@@ -116,8 +116,11 @@ class QueueTest(unittest.TestCase):
         self.assertIn("workspace/Part", out["res"]["text"])
 
     def test_alias_routes_to_queue(self):
-        # inspect_instance is a pure alias of get_instances (same args): it
-        # must canonicalize and ride the queue as get_instances.
+        # inspect_instance is an alias that must canonicalize and ride the
+        # queue under its real tool name. It resolves to get_all_properties,
+        # NOT get_instances: its prompt promises properties/attributes, and
+        # routing it to get_instances handed callers a children list labelled
+        # as property inspection.
         mark_polled()
         out = {}
 
@@ -130,11 +133,15 @@ class QueueTest(unittest.TestCase):
         cmd = None
         while time.time() < deadline:
             _, body = http("GET", "/queue/next?projectId=default")
-            if body["command"] and body["command"]["tool"] == "get_instances":
+            if body["command"] and body["command"]["tool"] == "get_all_properties":
                 cmd = body["command"]
                 break
             time.sleep(0.1)
-        self.assertIsNotNone(cmd, "alias did not canonicalize to get_instances")
+        self.assertIsNotNone(
+            cmd,
+            "alias did not canonicalize to get_all_properties - inspect_instance "
+            "must resolve to the property reader, not the children lister",
+        )
         http("POST", "/queue/result", {"id": cmd["id"], "result": {"found": []}})
         t.join(timeout=8)
         self.assertTrue(out["res"]["ok"], out["res"])

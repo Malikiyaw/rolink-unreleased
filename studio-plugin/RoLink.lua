@@ -7,7 +7,18 @@ local RunService = game:GetService("RunService")
 local MCP_URL = "http://127.0.0.1:3001"
 local POLL_INTERVAL = 0.2
 local PLUGIN_NAME = "RoLink 2.1"
-local PLUGIN_VERSION = "2.12.0"
+local PLUGIN_VERSION = "2.13.0"
+
+-- Explicit "the snippet returned nothing" marker.
+--
+-- jsonSafe CANNOT emit a nil field: a nil value in a Lua table is an absent
+-- key. `returned = nil` therefore disappeared from the JSON entirely, and
+-- execute_luau reached the model as `executed:true` with the result field
+-- missing - which reads as "it ran, I don't know what came back" and sent four
+-- sessions hunting a bridge bug that was never there. The nil case now travels
+-- as this string, so "no return value" and "the field was lost" cannot be
+-- confused. `hasReturn` still distinguishes them.
+rlRET_NIL = "[no return value]"
 
 local toolbar = plugin:CreateToolbar(PLUGIN_NAME)
 local btn = toolbar:CreateButton("RoLink", "AI bridge (160 tools, poll 200ms)", "rbxassetid://0")
@@ -1336,11 +1347,18 @@ end
 local function rlRound2(v: number): number
   return math.floor(v * 100 + 0.5) / 100
 end
-Motion = {
-  rootName = "RoLinkMotionAnimations",
-  effects = { tween = true, shake = true, fov = true, pulse = true },
-  effectRoot = "RoLinkMotionEffects",
-}
+-- MUTATE this table, never reassign it. A bare `Motion = { ... }` here REPLACED
+-- the table and silently discarded JOINT_CLASSES / IsJoint / JointsOf /
+-- JointFor / PoseChain, which are assigned at ~832-863. Every call site then
+-- died with "attempt to call a nil value":
+--   create_animation_track  -> Motion.PoseChain  (line ~953)
+--   create_motion_animation -> Motion.IsJoint    (line ~1702)
+-- That shipped in 2.12.0 and stayed invisible because the guard test only did
+-- assertIn("Motion.PoseChain(", src) - the text was present, the field was not.
+-- Pinned by tests/test_motion_table_integrity.py.
+Motion.rootName = "RoLinkMotionAnimations"
+Motion.effects = { tween = true, shake = true, fov = true, pulse = true }
+Motion.effectRoot = "RoLinkMotionEffects"
 function Motion.motionCleanName(raw:any, fallback:string): string
   local n = tostring(raw or fallback):gsub("^%s+", ""):gsub("%s+$", "")
   n = n:gsub("[^%w_%-]", "_"):sub(1, 64)
@@ -6550,7 +6568,7 @@ local function executeCommand(cmd:any): (any, string?)
       local q=args.query or ""; local st=args.searchType or "name"; local res={}; local truncated=false; for _,v in ipairs(game:GetDescendants()) do if st=="name" and v.Name:lower():find(q:lower()) then table.insert(res, v:GetFullName()) elseif st=="class" and v.ClassName==q then table.insert(res, v:GetFullName()) end; if #res>=100 then truncated=true; break end end; result={found=res, count=#res, truncated=truncated}
     -- 8-15 Scripting
     elseif tool=="execute_luau" or tool=="run_code" then
-      local code:string=cmd.command; if type(code) ~= "string" or code == "" then code = tostring(args.code or "") end; if code == "" or code == tool then error("validation_error: code is required for execute_luau (send Luau source as params.code or the queue command payload)") end; local ok2, ret2, out2, loader2=sandboxRun(code); if not ok2 then error(ret2) end; result={executed=true, loader=loader2 or "unknown", returned=ret2, hasReturn=ret2 ~= nil, output=out2 or "", preview=code:sub(1,200), previewNote="input echo only - the executed result is in returned/output"}
+      local code:string=cmd.command; if type(code) ~= "string" or code == "" then code = tostring(args.code or "") end; if code == "" or code == tool then error("validation_error: code is required for execute_luau (send Luau source as params.code or the queue command payload)") end; local ok2, ret2, out2, loader2=sandboxRun(code); if not ok2 then error(ret2) end; result={executed=true, loader=loader2 or "unknown", returned=(ret2 == nil and rlRET_NIL or ret2), hasReturn=ret2 ~= nil, output=out2 or "", preview=code:sub(1,200), previewNote="input echo only - the executed result is in returned/output"}
       local dm=tostring(args.datamodel_type or args.datamodel or "")
       if dm ~= "" and dm:lower() ~= "edit" then result.note="Queue path runs in the Edit plugin DataModel; Server/Client targeting is not executed here. For Play-server checks, put the code in a Server Script instead." end
       if dm:lower() == "client" or code:find("LocalPlayer", 1, true) then
@@ -6873,7 +6891,7 @@ local function jsonSafe(v:any, depth:number?, seen:{ [any]: boolean }?): any
   if depth > 6 then return "[truncated depth]" end
   local t = typeof(v)
   if t == "string" or t == "number" or t == "boolean" then return v end
-  if t == "nil" then return nil end
+  if t == "nil" then return rlRET_NIL end
   if t ~= "table" then
     return "[" .. t .. " " .. tostring(v):sub(1, 80) .. "]"
   end
@@ -7022,4 +7040,4 @@ task.spawn(function() while true do task.wait(20); if enabled then pcall(functio
   if #workspace:GetDescendants()>600 then metrics.avgFPS=35 end
   HttpService:RequestAsync({Url=MCP_URL.."/metrics", Method="POST", Headers={["Content-Type"]="application/json"}, Body=HttpService:JSONEncode(metrics)})
 end) end end end)
-log("RoLink 2.12.0 loaded [repo copy] - 160 tools ready, polling "..MCP_URL)
+log("RoLink 2.13.0 loaded [repo copy] - 160 tools ready, polling "..MCP_URL)

@@ -969,7 +969,7 @@
     generate_gdd: "plan_game", compile_visual: "compile_visual_graph", analytics_report: "report_analytics",
     analytics_suggestions: "suggest_design", collab_join: "session_users", collab_list: "session_users",
     collab_broadcast: "session_users", get_instance_tree: "get_instances",
-    search_scripts: "script_search", inspect_instance: "get_instances", heal_code: "refactor_code", rollback_list: "rollback",
+    search_scripts: "script_search", inspect_instance: "get_all_properties", heal_code: "refactor_code", rollback_list: "rollback",
   });
   const canonicalToolName = (name) => RL_TOOL_ALIASES[bareToolName(name)] || name;
   // Is `name` a tool we actually have? The bridge ADVERTISES names that may carry

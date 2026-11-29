@@ -1,10 +1,14 @@
-# RoLink 2.12.0 — AI → Roblox Studio
+# RoLink 2.13.0 — AI → Roblox Studio
 
 **Turn ChatGPT, DeepSeek, Gemini, Kimi, GLM, Qwen, Arena, Arena Agent, Meta AI, Claude, HF Chat, or Dola into a Roblox Studio agent.** Browser extension + local bridge + MCP. Download through GitHub, no build needed.
 
 > 🌐 Free alternative for building Roblox games with AI.
 
 Thirteen providers: **DeepSeek** (recommended), **ChatGPT**, **Gemini**, **Kimi** (`kimi.ai`), **GLM** (`chat.z.ai`), **Qwen** (`chat.qwen.ai`), **Arena** (`arena.ai`, Direct mode), **Arena Agent** (`arena.ai/agent`, supervised, work in progress — not fully working yet), **LMArena Agent** (`lmarena.ai/agent`, supervised, work in progress), **Meta AI**, **Claude** (`claude.ai`, supported), **HF Chat** (`huggingface.co/chat`, fresh support, login required), **Dola** (`dola.com`, work in progress — not usable yet, text-only). Pi (`pi.ai`) is unsupported — its abuse filters escalate to account bans; do not use RoLink there. Images off on ChatGPT free tier (separate quota); Gemini/Kimi may drop tools in long sessions; Arena chat keep **Direct** mode (Battle / Side-by-Side unsupported); Agent Mode runs supervised — it reads settled output, pauses at human prompts, and never votes for you.
+
+## New in 2.13.0
+
+See [CHANGELOG.md](CHANGELOG.md): **every animation tool was broken again, by one line.** The plugin assigns its joint helpers onto a `Motion` table at ~line 832, then ~500 lines later rebuilt that table with a bare `Motion = { ... }` — which *replaces* the value, discarding `JOINT_CLASSES`, `IsJoint`, `JointsOf`, `JointFor` and `PoseChain`. Every call site then died with `attempt to call a nil value`: `create_animation_track` at its `Motion.PoseChain` line, `create_motion_animation` at its `Motion.IsJoint` line. It now mutates the table instead of replacing it. The guard test that was supposed to catch this only did `assertIn("Motion.PoseChain(", src)` — the text was present, so it passed; a new test pins the *ordering* (no member assigned above a rebuild, and every referenced `Motion.x` actually defined). Also fixed in this release: **`execute_luau` silently dropped its result field** when a snippet returned nothing (`jsonSafe` returned Lua `nil`, and a nil value in a table is an *absent key*, so `returned` and `hasReturn` vanished from the JSON entirely — it now travels as an explicit `[no return value]` sentinel); `inspect_instance` resolved to `get_instances`, handing callers a **children list while its prompt promised properties** (now resolves to `get_all_properties`); oversized envelopes were **cut mid-line with no marker** (now cut on a line boundary and flagged `textTruncated` with a note that the tool itself completed); and the preflight **mass-create estimate fired on any script that both looped and created instances**, so a 2-part styling script was flagged "~400 estimated instances" (the `Instance.new` must now actually sit inside a loop body). **Plugin reinstall required.**
 
 ## New in 2.12.0
 
