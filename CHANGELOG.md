@@ -1,5 +1,125 @@
 # Changelog
 
+## [2.14.0] - 2026-11-24
+
+### Fix: agent mode read every command, then threw it away
+
+The month-long complaint: a command was visible in the agent trace, Studio never
+received it, and nothing said why.
+
+Strategy C of `allItems` in `providers/agent.js` and `providers/lmarena-agent.js`
+exists specifically for agent traces, where the command JSON lives in a viewer
+the role selectors do not know. It anchors one turn per code block:
+
+```js
+if (!isShown(b)) continue;
+```
+
+`isShown` is `getClientRects().length > 0`. Agent traces render the command and
+the code inside a **collapsed** container — "show steps", "view code", a folded
+tool-call card, a `<details>` element, a virtualized list row. A collapsed
+element has **no layout box**, so the block was skipped. The text was fully
+present in the DOM the whole time. The command was dropped between the DOM and
+the parser, and the UI had no way to distinguish "found a command and discarded
+it" from "the model sent nothing" — which is why it survived a month of reports
+and looked intermittently random (it only failed when the trace was folded).
+
+The gate is still correct for detached or empty nodes, so it is now:
+
+```js
+if (!isShown(b) && !blockTextPresent(b)) continue;
+```
+
+`blockTextPresent` requires `isConnected` and real `textContent` (≥8 chars) —
+`innerText` is empty inside a collapsed container, `textContent` is not. Blocks
+that still produce no turn container are counted and reported through
+`noteStrategy`, so the next miss is visible in diagnostics instead of needing a
+DOM dump. Both hosts carried the bug line-for-line and were patched together;
+`tests/test_agent_mode_extraction.py` pins all of it and asserts the two stay in
+step.
+
+### Fix: `execute_luau` never returned a value
+
+`runBudgeted` returns `(ok, value)`; `runWithDeadline` returns `(ok, ok2, value?)`.
+`pcall` prepends its own status, so:
+
+```
+pcall(runWithDeadline, chunk) -> [true, true, true, "hello"]
+                                  ^pcall ^ok2  ^?     ^the value
+```
+
+The caller read `ok2 = a` (=`true`), `ret = b` (=`true`) and **discarded slot 4**.
+Every snippet came back `executed:true, returned:true` with the result missing —
+for `return "hello"`, `return 42`, tables and `nil` alike. Both call sites now
+use `table.pack(pcall(...))` and index `packed[1]/[2]/[3]`, which cannot shift.
+
+`warn()` is now captured into `output` alongside `print()` via a shared
+`capture(prefix, sink)` helper: models reach for `warn` on the error path as
+often as `print` on the happy path, and the channel was empty whenever a snippet
+only warned.
+
+### Fix: `create_motion_animation` — `attempt to index nil with 'targetPath'`
+
+The manifest write read `config.targetPath` eight lines **above**
+`local config = {`, so it resolved to a missing global. The `confirm:true` path
+validated earlier and succeeded, which is why it only failed without `confirm`.
+
+### Fix: `NO_TRACKS: preset 'surrender' joints are not on the target rig`
+
+Every curated preset is authored in **R6** vocabulary (`Head`, `Torso`,
+`Right Arm`, …). An R15 rig exposes none of those names — it has `UpperTorso`,
+`RightUpperArm`, and 15 `AnimationConstraint`s, zero `Motor6D`s. `FindFirstChild`
+found none of the preset's parts, so `create_animation_from_description` failed
+with `NO_TRACKS` on **every** description on **every** R15 model. Neither the
+description nor the preset choice was ever involved.
+
+Added `Motion.R6_TO_R15`, `Motion.resolvePartName` and `Motion.rigPartIndex`;
+poses are keyed by the rig's **real** part name (the channel the Animator
+matches). Scoring is now rig-aware, so a preset the rig cannot drive is not a
+candidate and `surrender` can no longer win a fight description. When nothing
+matches, the error names the closest presets and the parts each one needs.
+
+### Fix: `MOTION_TRACK_NOT_FOUND` demanded part names, the analyzer printed joint names
+
+Both lookup sites now accept a **joint** name as an alias for its `Part1`, and
+the error prints the `joint->Part1` map for the actual rig. `analyze_animatable_model`
+now returns `joints[] = {joint, part0, part1}`, `parts[]`, `jointCount` and
+`jointClasses`, so the mapping is read off the analyzer instead of discovered in
+an error.
+
+### Fix: the analyzer's `warnings[]` could be truncated away
+
+A 200-node R15 tree pushed the JSON past `ENVELOPE_TEXT_CAP` (12,000 chars) and
+was cut mid-string, taking `warnings[]` with it. The analyzer gained a
+`summary:true` mode (counts + joint map + all warnings, no per-node tree), and
+`_make_envelope` hoists `warnings`/`note`/`controller`/`jointClasses` into their
+own envelope fields **outside** the cap. Truncation can no longer eat them.
+
+### Fix: `Model:PivotTo` offset the rig by half its height
+
+A humanoid rig's pivot is its `HumanoidRootPart`, which sits half a body above
+the feet, so a requested `y=3` put the HRP at `6.0`. The generated snippet now
+measures the model's lowest part, subtracts the offset, and reports `footOffset`
+and `feetY`. Also fixed a latent bug in the same snippet: `select(2, pcall(...))`
+returns the **error string** on failure, which is truthy.
+
+### Fix: `create_cutscene` rejected valid `{x,y,z}`
+
+`cutsceneNum3` demanded a table and nothing else, so an **array** passed the type
+check and silently became `(0,0,0)` — a wrong camera with no error. It now
+accepts `{x,y,z}`, `{x,y,z}` arrays, `"x,y,z"` strings, `Vector3` and `CFrame`,
+and reports how many components it actually found. `shake` accepts a bare
+number, an array, or the object form.
+
+### New gate: definition-before-use
+
+This bug class has now shipped three times (2.11.3 `rlEasingList`, 2.13.0
+`Motion` table rebuild, 2.14.0 `config.targetPath`). A scope-aware analyser was
+attempted and abandoned at 547 false positives on this file; what ships
+(`tests/test_use_before_declaration.py`) is scoped to **chunk-level function
+regions**, where all three lived. Verified against 2.13.0 source: it reports
+exactly `('config', 1983, 1991)` and nothing on the fixed file.
+
 ## [2.13.0] - 2026-11-29
 
 ### Fix: every animation tool was broken by one line

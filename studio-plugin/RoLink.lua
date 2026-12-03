@@ -7,7 +7,7 @@ local RunService = game:GetService("RunService")
 local MCP_URL = "http://127.0.0.1:3001"
 local POLL_INTERVAL = 0.2
 local PLUGIN_NAME = "RoLink 2.1"
-local PLUGIN_VERSION = "2.13.0"
+local PLUGIN_VERSION = "2.14.0"
 
 -- Explicit "the snippet returned nothing" marker.
 --
@@ -249,16 +249,26 @@ local function sandboxRun(code:string): (boolean, any, string, string)
   -- forbids varargs outside the vararg function itself (compile error
   -- "Cannot use '...' outside of a vararg function" kills the whole plugin
   -- at load). Pack once, unpack from the upvalue instead.
-  safeEnv.print = function(...)
-    local args = table.pack(...)
-    local parts:{string} = {}
-    for i = 1, args.n do parts[i] = tostring(args[i]) end
-    local line = table.concat(parts, "\t")
-    table.insert(captured, line)
-    pcall(function() (oldPrint :: any)(table.unpack(args, 1, args.n)) end)
+  -- `warn` is captured too: models reach for warn() on the error path exactly
+  -- as often as print() on the happy path, and the output channel used to
+  -- come back empty whenever a snippet only warned. Both stream to the real
+  -- console as well, so the user still sees them.
+  local function capture(prefix: string, sink: any)
+    return function(...)
+      local args = table.pack(...)
+      local parts:{string} = {}
+      for i = 1, args.n do parts[i] = tostring(args[i]) end
+      local line = table.concat(parts, "\t")
+      table.insert(captured, (prefix ~= "" and (prefix .. " " .. line)) or line)
+      pcall(function() (sink :: any)(table.unpack(args, 1, args.n)) end)
+    end
   end
+  safeEnv.print = capture("", oldPrint)
+  local oldWarn = safeEnv.warn
+  safeEnv.warn = capture("[warn]", oldWarn)
   local function finish(ok:boolean, val:any, used:string?): (boolean, any, string, string)
     safeEnv.print = oldPrint
+    safeEnv.warn = oldWarn
     return ok, val, table.concat(captured, "\n"):sub(1, 4000), used or "unknown"
   end
   local cok, cfn, loader, kind = compileChunk("RoLink", code)
@@ -275,15 +285,23 @@ local function sandboxRun(code:string): (boolean, any, string, string)
     if not envOk then
       return finish(false, tostring(envErr), "none")
     end
-    local okRun, a, b = pcall(runWithDeadline, res, code)
-    local ok2: boolean? = nil
-    local ret: any = nil
-    if okRun then
-      ok2 = a :: any
-      ret = b
-    else
-      return finish(false, tostring(a) .. " [code: " .. code:gsub("%s+", " "):sub(1, 120) .. "]" .. errLineCtx(code, tostring(a)), loader)
+    -- UNPACK, never destructure. `pcall(runWithDeadline, ...)` PREPENDS its own
+    -- success boolean, so the tuple arrives one slot to the right of where the
+    -- named form expects it:
+    --     pcall(runWithDeadline, f) -> [pcall_ok, okRun, a, b]
+    -- The old `local okRun, a, b = pcall(...)` therefore bound a=okRun and
+    -- b=a, and `ret=b` became runBudgeted's own `true` on every successful
+    -- run. execute_luau reported `returned:true` for `return "hello"`,
+    -- `return 42` and `return {..}` alike - the real value sat in a fourth
+    -- slot nothing read. Reproduced in a plain Lua runtime.
+    local packed = table.pack(pcall(runWithDeadline, res, code))
+    local okRun = packed[1]
+    if not okRun then
+      local crash = tostring(packed[2])
+      return finish(false, crash .. " [code: " .. code:gsub("%s+", " "):sub(1, 120) .. "]" .. errLineCtx(code, crash), loader)
     end
+    local ok2 = packed[2]
+    local ret = packed[3]
     if ok2 then return finish(true, ret, loader) end
     local err=tostring(ret); local healed=code
     if err:find("expected") or err:find("unfinished") then healed=balanceParens(healed); healed=healMissingEnds(healed) end
@@ -292,8 +310,8 @@ local function sandboxRun(code:string): (boolean, any, string, string)
       local hok, hfn, hloader = compileChunk("RoLinkHeal", healed)
       if hok and type(hfn) == "function" then
         applyEnv(hfn)
-        local hOk, hA, hB = pcall(runWithDeadline, hfn, healed)
-        if hOk and (hA :: any) then return finish(true, hB, hloader) end
+        local hPacked = table.pack(pcall(runWithDeadline, hfn, healed))
+        if hPacked[1] and (hPacked[2] :: any) then return finish(true, hPacked[3], hloader) end
       end
     end
     -- Error context: the model only sees a line number otherwise. Attach the
@@ -1665,13 +1683,112 @@ function Motion.motionSampleSequence(seq: Instance, t:number): { [string]: any }
   end
   return out
 end
+-- ── R6 -> R15 part-name resolution ──────────────────────────────────────
+-- Every curated preset in AnimationPresets is authored in R6 vocabulary
+-- ("Torso", "Right Arm"). An R15 rig exposes NO part with any of those names -
+-- its parts are UpperTorso, RightUpperArm, ... joined by AnimationConstraints,
+-- not Motor6Ds. create_animation_from_description looked each preset part up
+-- with FindFirstChild, found zero of them on any R15 rig, and failed with
+--   NO_TRACKS: preset 'surrender' joints are not on the target rig
+-- for EVERY description on EVERY R15 model. The description and the preset
+-- choice were never involved; the vocabularies simply did not overlap.
+--
+-- Resolution order per requested name: exact part name -> lowercase exact -> R6
+-- alias -> joint name ("RightShoulder"). Returning the rig's REAL name matters:
+-- the pose channel is keyed by the part name, so echoing the R6 spelling would
+-- build a tree the Animator cannot match.
+Motion.R6_TO_R15 = {
+  Head = "Head",
+  Torso = "UpperTorso",
+  ["Right Arm"] = "RightUpperArm",
+  ["Left Arm"] = "LeftUpperArm",
+  ["Right Leg"] = "RightUpperLeg",
+  ["Left Leg"] = "LeftUpperLeg",
+  HumanoidRootPart = "HumanoidRootPart",
+}
+-- analyze_animatable_model reports JOINT names; the pose channel wants PART
+-- names (the joint's Part1). This is the translation table between them, and
+-- it is also what MOTION_TRACK_NOT_FOUND used to demand the model guess.
+Motion.JOINT_TO_PART = {
+  RootJoint = "HumanoidRootPart",
+  Neck = "Head",
+  Waist = "UpperTorso",
+  RightShoulder = "RightUpperArm",
+  LeftShoulder = "LeftUpperArm",
+  RightElbow = "RightLowerArm",
+  LeftElbow = "LeftLowerArm",
+  RightWrist = "RightHand",
+  LeftWrist = "LeftHand",
+  RightHip = "RightUpperLeg",
+  LeftHip = "LeftUpperLeg",
+  RightKnee = "RightLowerLeg",
+  LeftKnee = "LeftLowerLeg",
+  RightAnkle = "RightFoot",
+  LeftAnkle = "LeftFoot",
+}
+-- Every part name the rig exposes, plus a lowercase index so "upper torso"
+-- resolves to "UpperTorso".
+function Motion.rigPartIndex(rig: Instance): { [string]: string }
+  local idx: { [string]: string } = {}
+  for _, d in ipairs(rig:GetDescendants()) do
+    if d:IsA("BasePart") then
+      idx[d.Name] = d.Name
+      local low = d.Name:lower()
+      if idx[low] == nil then idx[low] = d.Name end
+    end
+  end
+  return idx
+end
+-- Resolve ONE requested pose name against a rig: returns the rig's real part
+-- name, or nil. Never guesses silently - the caller reports what is missing.
+function Motion.resolvePartName(rig: Instance, wanted: string, idx: { [string]: string }?): string?
+  local parts = idx or Motion.rigPartIndex(rig)
+  if parts[wanted] then return parts[wanted] end
+  local lower = wanted:lower()
+  if parts[lower] then return parts[lower] end
+  local r15 = Motion.R6_TO_R15[wanted]
+  if r15 and parts[r15] then return parts[r15] end
+  local jointPart = Motion.JOINT_TO_PART[wanted]
+  if jointPart and parts[jointPart] then return parts[jointPart] end
+  return nil
+end
+-- Fraction of a preset's poses this rig can actually drive, plus the names it
+-- cannot. Rig-aware scoring uses this so a description cannot win with a
+-- preset that would write nothing.
+function Motion.presetCoverage(rig: Instance, preset: any, idx: { [string]: string }?): (number, { string }, { [string]: string })
+  local parts = idx or Motion.rigPartIndex(rig)
+  local resolved: { [string]: string } = {}
+  local missing: { string } = {}
+  local total, hit = 0, 0
+  for _, pose in ipairs(preset.poses or {}) do
+    total += 1
+    local requested = tostring(pose.part)
+    local real = Motion.resolvePartName(rig, requested, parts)
+    if real then
+      hit += 1
+      resolved[requested] = real
+    else
+      table.insert(missing, requested)
+    end
+  end
+  table.sort(missing)
+  return total > 0 and (hit / total) or 0, missing, resolved
+end
 function Motion.motionFindRigPart(target: Instance, wanted:string): BasePart
+  -- Accept a JOINT name as well as a PART name. analyze_animatable_model
+  -- reports joints, and this lookup used to reject exactly those names with
+  -- "Pose channels are PART names, not joint names" - telling the model to
+  -- translate by hand when the joint already knows its Part1. Resolve, then
+  -- verify the result really is a part on this rig.
+  local real = Motion.resolvePartName(target, wanted)
   local found: BasePart? = nil
   local count = 0
-  for _, d in ipairs(target:GetDescendants()) do
-    if d:IsA("BasePart") and d.Name == wanted then
-      count += 1
-      found = d
+  if real then
+    for _, d in ipairs(target:GetDescendants()) do
+      if d:IsA("BasePart") and d.Name == real then
+        count += 1
+        found = d
+      end
     end
   end
   if count == 0 then
@@ -1680,10 +1797,23 @@ function Motion.motionFindRigPart(target: Instance, wanted:string): BasePart
       if d:IsA("BasePart") then table.insert(valid, d.Name) end
     end
     table.sort(valid)
-    error("MOTION_TRACK_NOT_FOUND: target '" .. target:GetFullName() .. "' has no BasePart named '"
-      .. wanted:sub(1, 64) .. "'. Pose channels are PART names - the Animator matches "
-      .. "Pose.Name to the joint's Part1 name and ignores joint names. Parts on this rig: "
-      .. (#valid > 0 and table.concat(valid, ", ") or "none"))
+    -- Show the joint->part translation for the joints this rig actually has,
+    -- so the next call can use a name that exists.
+    local pairs_: { string } = {}
+    for _, j in ipairs(Motion.JointsOf(target)) do
+      local p1 = (j :: any).Part1
+      local p0 = (j :: any).Part0
+      if p1 then
+        table.insert(pairs_, j.Name .. "->" .. p1.Name
+          .. (p0 and (" (" .. p0.Name .. ")") or ""))
+      end
+    end
+    table.sort(pairs_)
+    error("MOTION_TRACK_NOT_FOUND: target '" .. target:GetFullName() .. "' has no part named '"
+      .. wanted:sub(1, 64) .. "' (joint aliases checked). Pose channels are PART names - the "
+      .. "Animator matches Pose.Name to the joint's Part1 name. Parts on this rig: "
+      .. (#valid > 0 and table.concat(valid, ", ") or "none")
+      .. ". Joint->Part1 map: " .. (#pairs_ > 0 and table.concat(pairs_, ", ") or "no joints"))
   end
   if count > 1 then
     error("MOTION_TRACK_AMBIGUOUS: target '" .. target:GetFullName() .. "' has duplicate BasePart name '"
@@ -1732,17 +1862,29 @@ function Motion.motionRigInfo(target: Instance, trackNames:{ [string]: boolean }
     end
   end
   for name in pairs(trackNames) do
-    local part = parts[name]
+    -- Same joint-name tolerance as motionFindRigPart: resolve the requested
+    -- name to the rig's real part, then look the part up in the tree we just
+    -- built. Without this, every track named after a joint (which is what
+    -- analyze_animatable_model prints) failed here even though the part exists.
+    local real = Motion.resolvePartName(target, name) or name
+    local part = parts[real]
     if not part then
       local valid: { string } = {}
       for _, d in ipairs(target:GetDescendants()) do
         if d:IsA("BasePart") then table.insert(valid, d.Name) end
       end
       table.sort(valid)
-      error("MOTION_TRACK_NOT_FOUND: no BasePart named '" .. name:sub(1, 64)
-        .. "' under '" .. target:GetFullName() .. "'. Pose channels are PART names, not "
-        .. "joint names. Parts on this rig: "
-        .. (#valid > 0 and table.concat(valid, ", ") or "none"))
+      local pairs_: { string } = {}
+      for _, j in ipairs(Motion.JointsOf(target)) do
+        local p1 = (j :: any).Part1
+        if p1 then table.insert(pairs_, j.Name .. "->" .. p1.Name) end
+      end
+      table.sort(pairs_)
+      error("MOTION_TRACK_NOT_FOUND: no part named '" .. name:sub(1, 64)
+        .. (real ~= name and ("' (resolved '" .. name .. "' to '" .. real .. "')") or "'")
+        .. " under '" .. target:GetFullName() .. "'. Pose channels are PART names. Parts on "
+        .. "this rig: " .. (#valid > 0 and table.concat(valid, ", ") or "none")
+        .. ". Joint->Part1 map: " .. (#pairs_ > 0 and table.concat(pairs_, ", ") or "no joints"))
     end
     local seen = part
     while seen and seen ~= root do
@@ -1976,14 +2118,6 @@ local function createMotionAnimation(args:{ [string]: any }): { [string]: any }
   made.animationId = tostring(animationId)
   made.path = sequence:GetFullName()
   sequence:SetAttribute("RoLinkMotionAnimation", name)
-  rlManifestWrite(name, {
-    schema = RL_MANIFEST_SCHEMA,
-    name = name,
-    sequencePath = sequence:GetFullName(),
-    targetPath = config.targetPath,
-    createdAt = tostring(os.date("!%Y-%m-%dT%H:%M:%SZ")),
-    source = "create_motion_animation",
-  })
   local playback = tostring(args.playback or "server")
   if playback ~= "server" and playback ~= "client" then
     error("playback must be server or client")
@@ -1997,6 +2131,18 @@ local function createMotionAnimation(args:{ [string]: any }): { [string]: any }
     state = (state ~= "") and state or nil, priority = priority, fadeIn = fadeIn, fadeOut = fadeOut,
     customCurves = Motion.motionCustomCurves(args.keyframes or {}),
   }
+  -- The manifest write must come AFTER `config` exists. It sat above this
+  -- declaration, so `config.targetPath` resolved to a missing global and
+  -- indexing it threw "attempt to index nil with 'targetPath'" (reported at
+  -- line 1983). Use-before-declaration, the 2.11.3 class, third occurrence.
+  rlManifestWrite(name, {
+    schema = RL_MANIFEST_SCHEMA,
+    name = name,
+    sequencePath = sequence:GetFullName(),
+    targetPath = config.targetPath,
+    createdAt = tostring(os.date("!%Y-%m-%dT%H:%M:%SZ")),
+    source = "create_motion_animation",
+  })
   local folder = Instance.new("Folder")
   folder.Name = name
   if config.state ~= nil then folder:SetAttribute("RoLinkControllerState", config.state) end
@@ -2272,8 +2418,48 @@ local Cutscene = {
   totalMax = 120,
 }
 function Cutscene.cutsceneNum3(t:any, what:string, shot:number): Vector3
-  if type(t) ~= "table" then error("shot " .. shot .. " " .. what .. " must be {x,y,z}") end
-  return Vector3.new(num((t::any).x, 0), num((t::any).y, 0), num((t::any).z, 0))
+  -- Accept every spelling a model actually emits for a 3-vector.
+  --
+  -- This used to demand a table and nothing else, so a perfectly reasonable
+  -- call failed with "shot 1 camera.position must be {x,y,z}" when the value
+  -- was an ARRAY ([0,5,10]), a STRING ("0, 5, 10"), or already a Vector3.
+  -- Worse, an array passed the type check and silently became (0,0,0)
+  -- because .x/.y/.z were nil - a wrong camera position with no error at all.
+  local x, y, z = 0, 0, 0
+  local vt = typeof(t)
+  if vt == "Vector3" then
+    return t :: Vector3
+  elseif vt == "CFrame" then
+    return (t :: CFrame).Position
+  elseif type(t) == "table" then
+    local tab = t :: any
+    if tab.x ~= nil or tab.y ~= nil or tab.z ~= nil then
+      x, y, z = num(tab.x, 0), num(tab.y, 0), num(tab.z, 0)
+    elseif (tab[1] ~= nil or tab[2] ~= nil or tab[3] ~= nil) then
+      -- JSON array form
+      x, y, z = num(tab[1], 0), num(tab[2], 0), num(tab[3], 0)
+    else
+      error("shot " .. shot .. " " .. what .. " must be {x,y,z} (got a table with no x/y/z or 1/2/3 keys)")
+    end
+  elseif type(t) == "string" then
+    -- "0, 5, 10" / "0 5 10" / "(0, 5, 10)"
+    local n: { number } = {}
+    for piece in (t :: string):gmatch("(-?%d+%.?%d*)") do
+      table.insert(n, tonumber(piece) or 0)
+      if #n >= 3 then break end
+    end
+    if #n < 3 then
+      error("shot " .. shot .. " " .. what .. " must be {x,y,z} (got string '"
+        .. (t :: string):sub(1, 32) .. "' with " .. #n .. " number(s))")
+    end
+    x, y, z = n[1], n[2], n[3]
+  elseif type(t) == "number" then
+    error("shot " .. shot .. " " .. what .. " must be {x,y,z} (got the single number "
+      .. tostring(t) .. " - pass three components)")
+  else
+    error("shot " .. shot .. " " .. what .. " must be {x,y,z} (got " .. vt .. ")")
+  end
+  return Vector3.new(x, y, z)
 end
 function Cutscene.cutsceneCheckShot(sD:any, i:number): { [string]: any }
   if type(sD) ~= "table" then error("shot " .. i .. " must be an object") end
@@ -2302,7 +2488,19 @@ function Cutscene.cutsceneCheckShot(sD:any, i:number): { [string]: any }
   end
   if (sD::any).shake ~= nil then
     local sh = (sD::any).shake
-    if type(sh) ~= "table" then error("shot " .. i .. " shake must be {amplitude, frequency}") end
+    -- `shake: 0.5` (a bare amplitude) and `shake: {0.5, 8}` (array) both used
+    -- to fail with "shake must be {amplitude, frequency}". Requiring the
+    -- object spelling for two optional numbers bought nothing; accept the
+    -- scalar and array forms instead of rejecting a call the model can
+    -- obviously mean.
+    if type(sh) == "number" then
+      sh = { amplitude = sh }
+    elseif type(sh) == "table" and (sh :: any).amplitude == nil and (sh :: any)[1] ~= nil then
+      sh = { amplitude = (sh :: any)[1], frequency = (sh :: any)[2] }
+    elseif type(sh) ~= "table" then
+      error("shot " .. i .. " shake must be {amplitude, frequency}, a number, or {amp, freq} (got "
+        .. typeof(sh) .. ")")
+    end
     local amp = num((sh::any).amplitude, 0.5)
     local freq = num((sh::any).frequency, 8)
     if amp < 0 or amp > 10 then error("shot " .. i .. " shake.amplitude must be 0-10") end
@@ -3384,7 +3582,64 @@ local function rlModelAnalyze(args: { [string]: any }): { [string]: any }
   elseif rotational > 0 then controller = "hierarchical transforms"
   elseif hasRoot then controller = "root motion"
   elseif hasRigid then controller = "rigid assembly" end
-  return { model = target:GetFullName(), animatable = nodes, warnings = warnings, controller = controller }
+  -- Observed rig shape, reported once so the model never has to guess why a
+  -- joint-named track is rejected: this rig has NO Motor6D and 15
+  -- AnimationConstraints, and the pose channel wants Part1 names, not joint
+  -- names. Emitting the mapping here means the caller reads it off the
+  -- analyzer instead of discovering it in a MOTION_TRACK_NOT_FOUND error.
+  local jointList: { [string]: any } = {}
+  local classCount: { [string]: number } = {}
+  for _, j in ipairs(Motion.JointsOf(target)) do
+    local cls = j.ClassName
+    classCount[cls] = (classCount[cls] or 0) + 1
+    local p1 = (j :: any).Part1
+    local p0 = (j :: any).Part0
+    table.insert(jointList, {
+      joint = j.Name,
+      part0 = p0 and p0.Name or nil,
+      part1 = p1 and p1.Name or nil,
+    })
+  end
+  table.sort(jointList, function(a, b) return tostring(a.part1 or "") < tostring(b.part1 or "") end)
+  local partsList: { string } = {}
+  for _, d in ipairs(target:GetDescendants()) do
+    if d:IsA("BasePart") then table.insert(partsList, d.Name) end
+  end
+  table.sort(partsList)
+  local jointClasses: { string } = {}
+  for cls, n in pairs(classCount) do table.insert(jointClasses, cls .. "=" .. tostring(n)) end
+  table.sort(jointClasses)
+  -- summary:true drops the per-node list. The full tree on a 200-node R15 rig
+  -- is what pushed the envelope past ENVELOPE_TEXT_CAP and truncated mid-JSON,
+  -- taking warnings[] with it; callers that only need "can I animate this and
+  -- with what names" get the counts, the joint map and every warning.
+  if args.summary == true then
+    return {
+      model = target:GetFullName(),
+      summary = true,
+      controller = controller,
+      animatableCount = #nodes,
+      partCount = #partsList,
+      jointCount = #jointList,
+      jointClasses = jointClasses,
+      joints = jointList,
+      parts = partsList,
+      warnings = warnings,
+      note = "summary:true - per-node tree omitted (call again without summary for animatable[]). "
+        .. "Use joints[].part1 names for create_animation_track / model tracks; joint names are accepted as aliases.",
+    }
+  end
+  return {
+    model = target:GetFullName(),
+    animatable = nodes,
+    warnings = warnings,
+    controller = controller,
+    jointCount = #jointList,
+    jointClasses = jointClasses,
+    joints = jointList,
+    parts = partsList,
+    note = "pose channels are keyed by PART name (joints[].part1); joints[].joint is accepted as an alias",
+  }
 end
 local function rlModelCreate(args: { [string]: any }): { [string]: any }
   local path = tostring(args.target or "")
@@ -5831,31 +6086,72 @@ local function createAnimationFromDescription(args: { [string]: any }): { [strin
   local desc = tostring(args.description or "")
   if desc == "" then error("description* is required (e.g. 'heavy sword swing', 'zombie shambler', 'looping text', 'happy jump')") end
   local dl = desc:lower()
+  -- Rig-aware scoring. The old loop scored every preset against the
+  -- description alone, then discovered at write time that the winner drove
+  -- zero parts ("NO_TRACKS: preset 'surrender' joints are not on the target
+  -- rig"). A preset this rig cannot drive is not a candidate: score it, then
+  -- drop it if its coverage is zero. Coverage also breaks ties, so between two
+  -- equally-matching presets the one that animates more of THIS rig wins.
+  local partIdx = Motion.rigPartIndex(target)
   local scored: { [string]: any } = {}
+  local rejected: { [string]: any } = {}
   for _, p in ipairs(AnimationPresets) do
-    local s = presetScore(p, dl)
-    if s > 0 then scored[#scored + 1] = { p = p, s = s } end
+    local sc = presetScore(p, dl)
+    if sc > 0 then
+      local cover, miss = Motion.presetCoverage(target, p, partIdx)
+      if cover <= 0 then
+        table.insert(rejected, { name = p.name, score = sc, missing = miss })
+      else
+        scored[#scored + 1] = { p = p, s = sc + cover * 2, cover = cover, missing = miss }
+      end
+    end
   end
   table.sort(scored, function(a, b) return a.s > b.s end)
   if #scored == 0 or scored[1].s < 4 then
-    error("NO_PRESET_MATCH: '" .. desc:sub(1, 60) .. "' matches no curated preset - run list_animation_presets for the catalog or refine the description (action + style words like 'attack', 'celebration', 'ambush', 'groovy' work well)")
+    -- Report the near-misses instead of a bare "no match": the model can then
+    -- either rename rig parts or pick a preset whose joints exist.
+    local why = ""
+    if #rejected > 0 then
+      table.sort(rejected, function(a, b) return a.score > b.score end)
+      local names: { string } = {}
+      for i = 1, math.min(3, #rejected) do
+        table.insert(names, "'" .. rejected[i].name .. "' (score " .. tostring(rejected[i].score)
+          .. ", needs " .. table.concat(rejected[i].missing, ", ") .. ")")
+      end
+      why = " Closest presets matched the words but share no part names with this rig: "
+        .. table.concat(names, "; ") .. "."
+    end
+    error("NO_PRESET_MATCH: '" .. desc:sub(1, 60) .. "' matches no curated preset this rig can animate - run list_animation_presets for the catalog or refine the description (action + style words like 'attack', 'celebration', 'ambush', 'groovy' work well)." .. why)
   end
   local best = scored[1].p
   local tracks: { [string]: any } = {}
   local missing: { string } = {}
+  local renamed: { [string]: string } = {}
   for _, pose in ipairs(best.poses or {}) do
     local tn = tostring(pose.part)
-    if not (target:FindFirstChild(tn) or target:FindFirstChild(tn, true)) then
+    -- Presets are authored in R6 vocabulary; an R15 rig has none of those
+    -- names. Resolve to the part the rig actually exposes and key the pose
+    -- channel by THAT name, which is what the Animator matches.
+    local real = Motion.resolvePartName(target, tn, partIdx)
+    if not real then
       table.insert(missing, tn)
       continue
     end
-    tracks[tn] = { kind = "custom", keys = rlPresetKeys(pose) }
+    if real ~= tn then renamed[tn] = real end
+    tracks[real] = { kind = "custom", keys = rlPresetKeys(pose) }
   end
   table.sort(missing)
   local trackCount = 0
   for _ in pairs(tracks) do trackCount += 1 end
   if trackCount == 0 then
-    error("NO_TRACKS: preset '" .. best.name .. "' joints are not on the target rig - use list_animation_presets to see matching presets")
+    error("NO_TRACKS: preset '" .. best.name .. "' drives no part on '" .. target:GetFullName()
+      .. "' - its poses are " .. table.concat(missing, ", ")
+      .. ". This rig exposes: " .. table.concat((function()
+        local names: { string } = {}
+        for n in pairs(partIdx) do table.insert(names, n) end
+        table.sort(names)
+        return names
+      end)(), ", "))
   end
   local wa = table.clone(args)
   if type(wa.name) ~= "string" or wa.name == "" then wa.name = best.name end
@@ -7040,4 +7336,4 @@ task.spawn(function() while true do task.wait(20); if enabled then pcall(functio
   if #workspace:GetDescendants()>600 then metrics.avgFPS=35 end
   HttpService:RequestAsync({Url=MCP_URL.."/metrics", Method="POST", Headers={["Content-Type"]="application/json"}, Body=HttpService:JSONEncode(metrics)})
 end) end end end)
-log("RoLink 2.13.0 loaded [repo copy] - 160 tools ready, polling "..MCP_URL)
+log("RoLink 2.14.0 loaded [repo copy] - 160 tools ready, polling "..MCP_URL)

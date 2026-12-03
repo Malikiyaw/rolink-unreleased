@@ -418,8 +418,12 @@ class PluginExecutionTest(unittest.TestCase):
         for pin in ("function compileChunk", 'loader_unavailable',
                     '"loadstring", nil', "for ANY code"):
             self.assertIn(pin, src)
-        # print() captured into output.
-        for pin in ("oldPrint", "captured", "safeEnv.print = function"):
+        # print() AND warn() are captured into `output`. Pinned by behaviour
+        # shape, not by one exact line: the capture used to be a single
+        # `safeEnv.print = function` assignment, which left warn() uncaptured
+        # so a snippet that only warned returned an empty output channel.
+        for pin in ("oldPrint", "captured", "safeEnv.print = capture(",
+                    "safeEnv.warn = capture(", "oldWarn", 'capture("[warn]", oldWarn)'):
             self.assertIn(pin, src)
 
     def test_toolbugfix_exact_first_paths(self):
@@ -892,7 +896,7 @@ class PluginExecutionTest(unittest.TestCase):
         # glance. The documented `RoLink 2.11.2 loaded` prefix must survive.
         with open(os.path.join(ROOT, "studio-plugin", "RoLink.lua"), encoding="utf-8") as f:
             src = f.read()
-        self.assertIn("RoLink 2.13.0 loaded [repo copy]", src)
+        self.assertIn("RoLink 2.14.0 loaded [repo copy]", src)
 
     def test_installed_plugin_state(self):
         import tempfile
