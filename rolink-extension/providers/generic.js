@@ -60,7 +60,12 @@ window.makeGenericProvider = function(opts){
     return list.find(e => e.offsetParent !== null) || list.find(e => e.isConnected) || null;
   };
   const editorText = () => { const e = getEditor(); return e ? (e.value != null ? e.value : e.textContent || "") : ""; };
-  const chatIsEmpty = () => allItems().length === 0;
+  // `allItems().length === 0` is a single boolean that cannot tell "no turns
+  // yet" from "turns exist but every selector missed them". A provider that
+  // CAN tell the difference (the Agent trace DOM, whose onboarding card grid
+  // leaked into allItems and made a blank chat look like an existing
+  // conversation) passes its own via opts.
+  const chatIsEmpty = opts.chatIsEmpty || (() => allItems().length === 0);
   const itemKey = opts.itemKey || function(it){
     if(!it) return null;
     const id = it.getAttribute("data-message-id") || it.getAttribute("data-id") || it.getAttribute("data-turn-id") || it.id;
@@ -375,7 +380,7 @@ window.makeGenericProvider = function(opts){
       if(_hooks.onUserMessage) _hooks.onUserMessage(P ? P.assistantCount() : 0);
     }, true);
   }
-  function isFreshChat(){ return chatIsEmpty(); }
+  function isFreshChat(){ return typeof opts.isFreshChat === "function" ? !!opts.isFreshChat() : chatIsEmpty(); }
 
   // ── the RLProvider object ────────────────────────────────────────────────
   // supportsVision is mutable on purpose: mode-switching providers (Arena

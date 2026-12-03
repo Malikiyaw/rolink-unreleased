@@ -1,5 +1,74 @@
 # Changelog
 
+## [2.16.0] - 2026-11-24
+
+### Fix: a blank Agent chat read as "No agent here"
+
+2.15.0 fixed the provider/route mismatch, so the Agent provider finally loads -
+and immediately exposed the next bug behind it. On a brand-new `arena.ai/agent`
+chat the bar said:
+
+    No agent here. Open a new chat to start one. (R2-no-signature)
+
+...on a page whose composer read "Ask anything..." and whose heading read "What
+would you like to do?".
+
+**Clicking New Chat could not fix it.** Arena re-renders the same onboarding
+card grid on every empty chat, so the condition being escaped was recreated by
+the act of escaping it.
+
+### Mechanism
+
+`chatIsEmpty()` was `allItems().length === 0`, and `allItems()` dropped landing
+chrome only when the text matched `LANDING_RE`. Arena had since rewritten its
+suggestion cards, and the regex knew none of the new copy:
+
+```
+"Suggest improvements to my repo"     -> counted as a TURN
+"Help me organize my Drive files"     -> counted as a TURN
+"Find this week's important emails"   -> counted as a TURN
+"Connect more apps"                   -> counted as a TURN
+"What would you like to do?"          -> correctly excluded (heading)
+```
+
+Four cards ⇒ `chatIsEmpty()` false ⇒ `isFreshChat()` false ⇒ the bar fell
+through to the `noagent` branch ⇒ orphan adoption ran on a blank page ⇒ the last
+"turn" (a suggestion card) contains no tool call ⇒ **R2-no-signature**.
+
+A stale marketing-copy regex was reported to the user as a model that refused to
+emit a command.
+
+### The fix is structural, not another string
+
+- `looksLikeTurnContainer()` decides what a turn IS: a message role, an
+  `<article>`, our injected chip, the bootstrap marker, or real prose. A card
+  grid with no message role is chrome **whatever its words say**.
+- `chatState()` replaces the single boolean with a tri-state:
+  `"empty"` (blank chat, cards showing, composer mounted) / `"chat"`
+  (a conversation exists) / `"unreadable"` (items exist, none is recognisable,
+  no composer - a selector failure, not an empty chat).
+- `generic.js` now honours `opts.chatIsEmpty` / `opts.isFreshChat`. It previously
+  ignored them outright, so a provider **could not** correct the boolean even if
+  it knew better - the seam simply did not exist.
+- `LANDING_RE` keeps the new copy as a belt-and-braces second line of defence,
+  explicitly documented as copy-dependent and prone to rot.
+- Both `agent.js` and `lmarena-agent.js` carry the identical block (asserted
+  byte-identical by the tests).
+
+### Also
+
+- The bar has a dedicated branch for `"empty"` that offers **Start**, and one for
+  `"unreadable"` that says "Can't read this chat" instead of asserting there is
+  no agent. An empty chat and a selector failure are different problems with
+  different fixes; conflating them is what sent this bug to the wrong place.
+- The `R2-no-signature` refusal now carries the census that produced it -
+  `turns=N (Nu/Ma) state=S lastLen=L`. On the reported page it reads
+  `turns=4 (0u/4a) state=empty lastLen=33`, which makes four phantom turns
+  obvious from a screenshot alone.
+- **Anti-overcorrection:** a turn container with prose but no message role still
+  counts as a turn. Making a *populated* chat read as empty would be worse than
+  the original bug - it would offer Start on a conversation in progress.
+
 ## [2.15.0] - 2026-11-24
 
 ### Fix: agent mode was running the WRONG PROVIDER (the actual root cause)

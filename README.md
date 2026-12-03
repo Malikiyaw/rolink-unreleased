@@ -1,10 +1,14 @@
-# RoLink 2.15.0 — AI → Roblox Studio
+# RoLink 2.16.0 — AI → Roblox Studio
 
 **Turn ChatGPT, DeepSeek, Gemini, Kimi, GLM, Qwen, Arena, Arena Agent, Meta AI, Claude, HF Chat, or Dola into a Roblox Studio agent.** Browser extension + local bridge + MCP. Download through GitHub, no build needed.
 
 > 🌐 Free alternative for building Roblox games with AI.
 
 Thirteen providers: **DeepSeek** (recommended), **ChatGPT**, **Gemini**, **Kimi** (`kimi.ai`), **GLM** (`chat.z.ai`), **Qwen** (`chat.qwen.ai`), **Arena** (`arena.ai`, Direct mode), **Arena Agent** (`arena.ai/agent`, supervised, work in progress — not fully working yet), **LMArena Agent** (`lmarena.ai/agent`, supervised, work in progress), **Meta AI**, **Claude** (`claude.ai`, supported), **HF Chat** (`huggingface.co/chat`, fresh support, login required), **Dola** (`dola.com`, work in progress — not usable yet, text-only). Pi (`pi.ai`) is unsupported — its abuse filters escalate to account bans; do not use RoLink there. Images off on ChatGPT free tier (separate quota); Gemini/Kimi may drop tools in long sessions; Arena chat keep **Direct** mode (Battle / Side-by-Side unsupported); Agent Mode runs supervised — it reads settled output, pauses at human prompts, and never votes for you.
+
+## New in 2.16.0
+
+See [CHANGELOG.md](CHANGELOG.md): **a blank Agent chat read as "No agent here"** — the bug immediately behind 2.15.0's provider fix. `chatIsEmpty()` was `allItems().length === 0`, and `allItems()` filtered onboarding chrome by a **marketing-copy regex**. Arena had since rewritten its suggestion cards ("Suggest improvements to my repo", "Help me organize my Drive files", "Find this week's important emails", "Connect more apps"), none of which the old pattern knew — so four cards counted as four *conversation turns*, the page looked like a chat RoLink hadn't started, and the bar fell through to orphan-adoption, which reported `R2-no-signature` because a suggestion card contains no tool call. **Clicking New Chat could not help**: Arena re-renders the same card grid on every empty chat, so the condition being escaped was recreated by the act of escaping it. Detection is now **structural** — a message role, an `<article>`, our injected chip, or real prose makes a turn; a card grid with no message role is chrome whatever it says — and the single boolean became a tri-state: `empty` / `chat` / `unreadable`. `generic.js` now honours a provider's `chatIsEmpty` override, a seam that simply did not exist before. A populated chat still reads as populated (asserted), because making *that* mistake would be worse: it would offer Start on a conversation in progress. The `R2` refusal now prints its census (`turns=4 (0u/4a) state=empty`), so phantom turns are obvious from a screenshot.
 
 ## New in 2.15.0
 
