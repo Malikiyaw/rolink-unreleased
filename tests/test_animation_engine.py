@@ -180,8 +180,13 @@ class AnimationEngineTest(unittest.TestCase):
             self.assertIn(s, seg, s + " must appear")
 
     def test_createAnimationFromDescription_shape(self):
-        seg = self.plugin[self.plugin.find("local function createAnimationFromDescription"):
-                          self.plugin.find("local function createAnimationFromDescription") + 3000]
+        # Slice to the END of the function, not a fixed +3000 window: the body
+        # grew past 3000 chars when rig-aware scoring and R6->R15 resolution
+        # were added, and a byte window silently stops seeing the return.
+        start = self.plugin.find("local function createAnimationFromDescription")
+        self.assertGreater(start, -1, "createAnimationFromDescription is gone")
+        nxt = self.plugin.find("\nlocal function ", start + 1)
+        seg = self.plugin[start:nxt if nxt > 0 else len(self.plugin)]
         for s in ("created = true, preset = best.name", "rlModelWriteFresh(wa",
                   "resolvedEasings = presetEasings(best)", "trackCount = trackCount"):
             self.assertIn(s, seg, s + " must appear")

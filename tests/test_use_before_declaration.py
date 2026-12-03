@@ -182,10 +182,19 @@ class DeclarationOrderTest(unittest.TestCase):
         self.assertTrue(decls, "no `local config =` found")
         self.assertTrue(uses, "config.targetPath write disappeared - check the manifest write still exists")
         # The write inside createMotionAnimation must follow that function's decl.
-        decl_in_motion = [d for d in decls if 1900 < d < 2100]
+        # Located by scanning the function BODY, not by hardcoded line numbers:
+        # an earlier version pinned 1900 < line < 2100 and broke the moment
+        # Phase 3 added code above it.
+        body_start = self.code.find("local function createMotionAnimation")
+        self.assertGreater(body_start, -1, "createMotionAnimation is gone")
+        next_fn = self.code.find("\nlocal function ", body_start + 1)
+        body_end = next_fn if next_fn > 0 else len(self.code)
+        body_first_line = self.code[:body_start].count("\n") + 1
+        body_last_line = self.code[:body_end].count("\n") + 1
+        decl_in_motion = [d for d in decls if body_first_line <= d <= body_last_line]
         self.assertTrue(decl_in_motion, "no `local config` in createMotionAnimation")
         for use in uses:
-            if 1950 < use < 2100:
+            if body_first_line <= use <= body_last_line:
                 self.assertTrue(
                     any(use > d for d in decl_in_motion),
                     "config.targetPath read at line %d is above every `local config` "

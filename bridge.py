@@ -1980,9 +1980,36 @@ def _model_transform_luau(root_path, at=None, scale=None, rotate=None, anchor=No
     lines.append('if not t:IsA("Model") then error("expected_a_Model_got_" .. t.ClassName) end')
     if scale is not None and float(scale) != 1.0:
         lines.append("t:ScaleTo(%s)" % _luau_num(scale))
+    lines.append("local _footOffset = 0")
     if at is not None:
         x, y, z = [float(v) for v in at]
-        cf = "CFrame.new(%s, %s, %s)" % (_luau_num(x), _luau_num(y), _luau_num(z))
+        # `at` means THE RIG'S FEET, but PivotTo lands the model's PIVOT. A
+        # humanoid rig's pivot is its PrimaryPart (HumanoidRootPart), which sits
+        # half a body above the feet: asking for y=3.0 put the HRP at 6.0 and
+        # the model floated a full torso into the air. Measure the offset and
+        # subtract it so the part of the model that touches the ground is what
+        # arrives at the requested point. Empty/zombie models have no
+        # meaningful bounds and keep the raw pivot.
+        lines.append("local _mingY = math.huge")
+        lines.append("local _pivP = t:GetPivot().Position")
+        lines.append("for _, d in ipairs(t:GetDescendants()) do")
+        lines.append("  if d:IsA(\"BasePart\") then")
+        # Combined bounds when available (accounts for meshes that extend past
+        # their Size), else the AABB from Size. pcall is unpacked explicitly -
+        # `select(2, pcall(...))` yields the ERROR STRING on failure, which is
+        # truthy and would have been read as a CFrame.
+        lines.append("    local _ok, _c = pcall(function() return d:GetBoundingBox() end)")
+        lines.append("    local lo")
+        lines.append("    if _ok and _c then")
+        lines.append("      lo = _c.Position.Y - _c.Size.Y / 2")
+        lines.append("    else")
+        lines.append("      lo = d.Position.Y - d.Size.Y / 2")
+        lines.append("    end")
+        lines.append("    if lo < _mingY then _mingY = lo end")
+        lines.append("  end")
+        lines.append("end")
+        lines.append("if _mingY < math.huge and _mingY ~= _pivP.Y then _footOffset = _pivP.Y - _mingY end")
+        cf = "CFrame.new(%s, %s - _footOffset, %s)" % (_luau_num(x), _luau_num(y), _luau_num(z))
         if rotate:
             cf += " * CFrame.Angles(0, %s, 0)" % _deg_to_rad_num(rotate)
         lines.append("t:PivotTo(%s)" % cf)
@@ -1997,7 +2024,8 @@ def _model_transform_luau(root_path, at=None, scale=None, rotate=None, anchor=No
         lines.append("end")
     lines.append("local p = t:GetPivot().Position")
     lines.append("return {className = t.ClassName, fullName = t:GetFullName(), "
-                 "anchoredParts = anchored, pivotX = p.X, pivotY = p.Y, pivotZ = p.Z}")
+                 "anchoredParts = anchored, pivotX = p.X, pivotY = p.Y, pivotZ = p.Z, "
+                 "feetY = p.Y - _footOffset, footOffset = _footOffset}")
     return "\n".join(lines), None
 
 
@@ -6030,6 +6058,19 @@ def _make_envelope(tool, cid, status, t0, result=None, code=None, message=None):
         env = {"ok": True, "tool": tool, "executionId": cid, "status": "success",
                "durationMs": dur, "text": text, "images": [],
                "verification": {"checked": False}}
+        # Hoist the fields that must survive a cap. `warnings[]` is the whole
+        # point of analyze_animatable_model on a rig it cannot fully walk, and
+        # a 200-node R15 tree pushed the JSON past the cap so the array was
+        # cut off mid-string: the model saw a dead truncated blob and never
+        # learned WHY. These keys travel as their own envelope fields, outside
+        # the text cap, so truncation can never eat them.
+        if isinstance(result, dict):
+            for key in ("warnings", "note", "controller", "jointClasses",
+                        "jointCount", "partCount", "animatableCount", "summary"):
+                if key in result:
+                    env[key] = result[key]
+            if truncated and isinstance(result.get("warnings"), list) and result["warnings"]:
+                env["warningsSurvivedTruncation"] = True
         if truncated:
             # A silent mid-line cut is indistinguishable from a tool that
             # returned partial data. take_snapshot was reported as "output was
