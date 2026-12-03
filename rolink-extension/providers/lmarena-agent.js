@@ -194,6 +194,17 @@ const RLProvider = (() => {
   }
 
   // ── Editor (ProseMirror contenteditable; no <form> on /agent) ──────────────
+  // Text that exists in the DOM but inside a collapsed container: no layout
+  // box, yet `textContent` is complete. Used to admit folded code blocks as
+  // turn anchors (see strategy C). A block must carry real text - never an
+  // empty placeholder - so hidden scaffolding cannot fabricate turns.
+  function blockTextPresent(el) {
+    try {
+      if (!el || !el.isConnected) return false;
+      const t = (el.textContent || "");
+      return t.trim().length >= 8;
+    } catch { return false; }
+  }
   const isShown = (e) => { try { return e.getClientRects().length > 0; } catch { return false; } };
   const inOwnUi = (e) => { try { return !!(e.closest && e.closest("#rl-root")); } catch { return false; } };
   // Only a vote-gate dialog disqualifies an editor: the app shell itself may
@@ -508,12 +519,23 @@ const RLProvider = (() => {
       try { edRoot = getEditor(); } catch {}
       const turns = [];
       const seen = new Set();
+      let orphanBlocks = 0;
       let blocks = [];
       try { blocks = queryScopes("pre, code"); } catch {}
       for (const b of blocks) {
         try {
           if (inOwnUi(b) || inVoteDialog(b)) continue;
-          if (!isShown(b)) continue;
+          // A code block inside a COLLAPSED accordion / <details> / virtualized
+          // row has no client rects, so the old `if (!isShown(b)) continue`
+          // skipped it and the command never became a turn. Agent traces
+          // routinely fold the command JSON and the code into exactly such a
+          // collapsed row ("show steps", "view code", a collapsed tool-call
+          // card), which is why agent mode looked like it silently dropped
+          // commands on BOTH arena.ai/agent and lmarena.ai/agent: the text was
+          // fully present in the DOM, only the visibility gate rejected it.
+          // Keep the gate for truly detached blocks and accept any block whose
+          // text is really there (that is what readText consumes).
+          if (!isShown(b) && !blockTextPresent(b)) continue;
           if (edRoot && (b === edRoot || edRoot.contains(b))) continue;
           // Skip inline code words ("use `list_commands`"): only blocks with a
           // command shape - or enough text to hold one - anchor turns, or every
@@ -531,8 +553,16 @@ const RLProvider = (() => {
           }
           const t = turnForCodeBlock(b, edRoot);
           if (t && !seen.has(t)) { seen.add(t); turns.push(t); }
+          else if (!t) orphanBlocks += 1;
         } catch {}
       }
+      // Surface blocks that carried a command signature but produced no turn.
+      // "Command detected in the chat, nothing sent to Studio" was
+      // indistinguishable from "no command in the chat"; this counter makes the
+      // difference visible in the provider diagnostics instead of requiring a
+      // DOM dump to discover.
+      if (orphanBlocks > 0) noteStrategy("code-anchored", turns.length + " ("
+        + orphanBlocks + " command block(s) had no turn container)");
       // Drop nested duplicates (keep outermost = most context), doc order.
       const top = turns.filter((t) => !turns.some((o) => o !== t && o.contains(t)));
       try {
