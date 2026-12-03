@@ -347,7 +347,55 @@ const RLProvider = (() => {
   // every strategy (role/trace/code/flat/geometry) stays consistent and
   // chatIsEmpty is true until a real turn exists. A node carrying a live
   // command or our marker is never chrome, even if it quotes the phrases.
-  const LANDING_RE = /what would you like to do|get started|create a landing page|create a sleek|build a dashboard|turn data into|make a game|build a playable|design to code|upload an image|build a fullstack|create a templated|launch a storefront|create a beautiful online shop|follow us for the latest in ai/i;
+  // Copy-dependent clue list. This is a LOSSY heuristic and it rots: Arena
+  // rewrote its onboarding cards to "Suggest improvements to my repo", "Help me
+  // organize my Drive files", "Find this week's important emails" and "Connect
+  // more apps", none of which the old list knew. Four suggestion cards were
+  // then counted as four CONVERSATION TURNS, so chatIsEmpty() was false on a
+  // blank chat, isFreshChat() was false with it, and the bar fell through to
+  // "No agent here. Open a new chat to start one. (R2-no-signature)" - on a
+  // page whose composer said "Ask anything..." and whose heading said "What
+  // would you like to do?".
+  //
+  // Clicking New Chat could not fix that: Arena re-renders the same card grid
+  // on the new empty chat, so the offending condition is recreated by the act
+  // of escaping it.
+  //
+  // The structural test below is the real fix. This list stays as a cheap
+  // second line of defence ONLY, and must never be the sole reason a node is
+  // treated as chrome.
+  const LANDING_RE = /what would you like to do|get started|create a landing page|create a sleek|build a dashboard|turn data into|make a game|build a playable|design to code|upload an image|build a fullstack|create a templated|launch a storefront|create a beautiful online shop|follow us for the latest in ai|suggest improvements|organize my drive|important emails|connect more apps|help me write|brainstorm|summari[sz]e|plan a trip|write a story|explain a concept/i;
+  // Nothing on the onboarding surface is a conversation turn: it is a heading,
+  // a card grid of <button>/<a>, and the composer. So classify STRUCTURALLY -
+  // a node with a message role, an <article>, or a real turn wrapper is a
+  // turn; a clickable card with no role is chrome, whatever its words say.
+  const TURN_ROLE_ATTR = "data-message-author-role, [data-message-author-role], [data-turn-id], [data-message-id], [role='article']";
+  const TURN_TAG_RE = /^(ARTICLE)$/;
+  const CARD_TAG_RE = /^(BUTTON|A)$/;
+  function looksLikeTurnContainer(it) {
+    try {
+      if (!it) return false;
+      if (it.matches && it.matches(TURN_ROLE_ATTR)) return true;
+      if (TURN_TAG_RE.test(it.tagName || "")) return true;
+      // A suggestion/link card: clickable itself, no message role anywhere.
+      if (CARD_TAG_RE.test(it.tagName || "")) return false;
+      // A wrapper that holds ONLY cards (the onboarding grid) is chrome too.
+      const cards = it.querySelectorAll ? [...it.querySelectorAll("button, a")] : [];
+      const paras = it.querySelectorAll ? [...it.querySelectorAll("p")] : [];
+      if (cards.length >= 2 && paras.length === 0 && !it.querySelector("pre, code")) return false;
+      if (it.querySelector && it.querySelector(TURN_ROLE_ATTR)) return true;
+      if (it.querySelector && it.querySelector("article")) return true;
+      // Prose with no message role at all. Arena has shipped turn containers
+      // without data-message-author-role, and treating those as chrome would
+      // make a POPULATED chat read as empty - the mirror of the bug this fixes,
+      // and worse (it would offer Start on an in-progress conversation). Real
+      // answer text means a turn; the card grid above is already excluded.
+      if (paras.length > 0) return true;
+      // A lone long text block with no cards is a reply too.
+      if (cards.length === 0 && (it.textContent || "").trim().length >= 80) return true;
+      return false;
+    } catch { return false; }
+  }
   function isLandingChromeText(s) {
     try {
       if (!s || s.length >= 600) return false;
@@ -857,6 +905,56 @@ const RLProvider = (() => {
     } catch {}
     return t;
   }
+  // ── Empty-chat detection (tri-state, structural) ──────────────────────────
+  // The generic default is `allItems().length === 0`, a single boolean built on
+  // a filtered list. That collapses two very different situations into one:
+  //
+  //   NO TURNS YET   - a genuinely empty chat (the composer is right there and
+  //                    the onboarding hero is showing)
+  //   UNREADABLE DOM - turns exist but every selector missed them
+  //
+  // Conflating them is what produced "No agent here. Open a new chat to start
+  // one." on a NEW chat: the onboarding cards were counted as turns, so the
+  // page looked like a conversation RoLink had not started, and the core fell
+  // through to orphan-adoption, which then reported R2-no-signature because a
+  // suggestion card contains no tool call.
+  //
+  // Measured structurally instead: a blank chat has a mounted composer and no
+  // element that carries a message role / <article> / our injected chip.
+  function hasRealTurn() {
+    try {
+      const items = allItems();
+      for (const it of items) {
+        try {
+          if (it.dataset && it.dataset.rlLoop) return true;      // our own turn
+          if (it.querySelector && it.querySelector(".rl-chip")) return true;
+          if (looksLikeTurnContainer(it)) return true;
+          if ((it.textContent || "").indexOf(SYS_MARKER) !== -1) return true;
+        } catch {}
+      }
+      return false;
+    } catch { return false; }
+  }
+  // Tri-state, because the bar must be able to say WHICH failure it is.
+  //   "empty"      -> standby + Start (the correct state for this screenshot)
+  //   "chat"       -> an existing conversation we did not start
+  //   "unreadable" -> selectors found items but recognised none of them
+  function chatState() {
+    let items = [];
+    try { items = allItems(); } catch { items = []; }
+    if (!items.length) return "empty";
+    if (hasRealTurn()) return "chat";
+    // Items exist but not one is structurally a turn. On a page with a live
+    // composer and the onboarding hero, that is an EMPTY chat whose card grid
+    // leaked through. Say "empty" so Start works; if there is no composer the
+    // page really is something we do not understand.
+    let ed = null;
+    try { ed = getEditor(); } catch {}
+    return ed ? "empty" : "unreadable";
+  }
+  function chatIsEmptyAgent() { return chatState() !== "chat"; }
+  function isFreshChatAgent() { return chatState() === "empty"; }
+
   const P = window.makeGenericProvider({
     id: "agent",
     displayName: "Arena Agent",
@@ -901,6 +999,12 @@ const RLProvider = (() => {
     // Multi-strategy turn discovery + marker-first user classification (must
     // go via opts so counts, chatIsEmpty and itemKey stay consistent).
     allItems, isUser: isUserItem,
+    // Override the generic `allItems().length === 0` with the structural
+    // tri-state above. Goes through opts (not augment) so every derived helper
+    // inside the factory - assistantItems, counts, lastAssistant - is built on
+    // the same definition of "a turn exists".
+    chatIsEmpty: chatIsEmptyAgent,
+    isFreshChat: isFreshChatAgent,
     // The generic stop-btn + stream sampling cannot see the orchestration
     // phase (static "orchestrating..." text, no growth). Report it here so the
     // watcher waits instead of finalizing an empty turn. BOUNDED: a static
@@ -929,6 +1033,10 @@ const RLProvider = (() => {
       // precedent): a command quoted inside thinking must not read as a still-
       // visible raw block (chip rebuild spam + done/run flapping).
       P.thinkingSel = THOUGHT_SEL;
+      // Tri-state empty-chat report, read by the core's bar so it can name the
+      // real situation ("empty" / "chat" / "unreadable") instead of guessing
+      // from counts. Exposed here because opts only feeds the factory.
+      try { P.chatState = chatState; } catch {}
       // Bounded hold only: settled comparisons proceed immediately; anything
       // earlier is still streaming (the core caps the hold at
       // UNSETTLED_GRACE_MS, so an odd comparison delays but never wedges).

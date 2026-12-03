@@ -2285,7 +2285,20 @@
       if (after && P.isUserItem(after) &&
           RLParse.isInjectedFeedback(P.classifyText(after, ".rl-chip"))) return { refusal: "R5-has-result", turns };
       const txt = P.itemText(item);
-      if (!RLParse.hasToolSignature(txt)) return { refusal: "R2-no-signature", turns };
+      if (!RLParse.hasToolSignature(txt)) {
+        // Name the numbers that decided this. "R2-no-signature" alone sent a
+        // month of reports looking for a model that refused to emit a command,
+        // when the real situation was `turns=4` on a blank chat whose four
+        // onboarding cards were being read as conversation. The census makes
+        // that obvious from a screenshot: a blank chat should read turns=0.
+        let uc = -1, ac = -1, st = "";
+        try { uc = P.userCount ? P.userCount() : -1; } catch {}
+        try { ac = P.assistantCount ? P.assistantCount() : -1; } catch {}
+        try { st = (typeof P.chatState === "function") ? P.chatState() : ""; } catch {}
+        const census = `turns=${turns} (${uc}u/${ac}a)` + (st ? ` state=${st}` : "")
+          + ` lastLen=${(txt || "").length}`;
+        return { refusal: "R2-no-signature " + census, turns };
+      }
       if (isRememberedExecuted(item, txt)) return { refusal: "R5-has-result", turns };
       if (!RLParse.parseToolCalls(txt).length) return { refusal: "R3-unparseable", turns };
       // Same-chat proof, first hit wins (logged): marker text (survives the
@@ -3850,6 +3863,30 @@
           label = "▶︎ Start Roblox agent"; kind = "start";
         }
         disabled = !bridgeOk && !addonOk;
+      } else if (typeof P.chatState === "function" && P.chatState() === "empty") {
+        // The page IS an empty chat, but chatIsEmpty()/isFreshChat() did not
+        // recognise it - a provider that can tell the difference reports
+        // "empty" here. Believing the counts over the report is what printed
+        // "No agent here. Open a new chat" on a BRAND-NEW chat, whose composer
+        // said "Ask anything..." - and New Chat could not help, because
+        // clicking it re-renders the same onboarding cards that confused the
+        // counts in the first place. Offer Start: the page is startable.
+        const canStart = bridgeOk || addonOk;
+        toneClass = canStart ? "standby" : "warn";
+        warn = !canStart;
+        msg = canStart
+          ? `Standby. Start the agent, or just chat.`
+          : `Run <b>start.bat</b> on your PC.`;
+        if (canStart) { label = "▶︎ Start Roblox agent"; kind = "start"; }
+        disabled = !canStart;
+      } else if (typeof P.chatState === "function" && P.chatState() === "unreadable") {
+        // Turns are on screen but none matched a known shape. Say THAT instead
+        // of asserting there is no agent: a selector failure and an empty chat
+        // are different problems with different fixes, and conflating them sent
+        // this one to the wrong place for a month.
+        toneClass = "noagent";
+        msg = `<b>Can't read this chat</b> · the page has content RoLink does not recognise`
+          + ` (selectors may be stale)`;
       } else {
         toneClass = "noagent";
         msg = `No agent here. Open a new chat to start one.`;
