@@ -7,7 +7,7 @@ local RunService = game:GetService("RunService")
 local MCP_URL = "http://127.0.0.1:3001"
 local POLL_INTERVAL = 0.2
 local PLUGIN_NAME = "RoLink 2.1"
-local PLUGIN_VERSION = "2.16.0"
+local PLUGIN_VERSION = "2.17.0"
 
 -- Explicit "the snippet returned nothing" marker.
 --
@@ -7336,4 +7336,4 @@ task.spawn(function() while true do task.wait(20); if enabled then pcall(functio
   if #workspace:GetDescendants()>600 then metrics.avgFPS=35 end
   HttpService:RequestAsync({Url=MCP_URL.."/metrics", Method="POST", Headers={["Content-Type"]="application/json"}, Body=HttpService:JSONEncode(metrics)})
 end) end end end)
-log("RoLink 2.16.0 loaded [repo copy] - 160 tools ready, polling "..MCP_URL)
+log("RoLink 2.17.0 loaded [repo copy] - 160 tools ready, polling "..MCP_URL)

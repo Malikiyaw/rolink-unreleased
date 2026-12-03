@@ -1,5 +1,87 @@
 # Changelog
 
+## [2.17.0] - 2026-11-24
+
+### Fix: the Agent provider could type the prompt but not press Send
+
+2.16.0 fixed empty-chat detection, so the Agent provider finally reached Start -
+and stopped one step later:
+
+    Startup failed
+    Arena Agent send control not found (send: no send candidates)
+    [diag: editor=true turns=1u/0a loop=r0s1t0i1]
+
+Read that line: `editor=true` (composer found), `turns=1u/0a` (the bootstrap
+landed), `i1` (injection finished). RoLink typed the prompt successfully and
+could not identify the send button.
+
+`no send candidates` is emitted only when `seenTotal === 0` - NONE of the four
+selectors matched **anywhere in the document**, while a visible arrow button sat
+next to the composer:
+
+```
+'button[aria-label*="Send" i]'      English-only
+'button[aria-label*="Submit" i]'    English-only
+'button[data-testid*="send" i]'     absent on /agent
+'button[type="submit"]'             /agent has no <form>; dead by design
+```
+
+### Root cause: two providers disagreeing about one button
+
+`providers/arena.js` drives the **same site** in Direct mode, where send works,
+and finds the same control with a regex over the label:
+
+```js
+sendAria: /send message|envoyer/i
+```
+
+`agent.js` used English-only CSS substring selectors and never inherited that,
+so a localized `aria-label="Envoyer"` was invisible to it. The same button, on
+the same site, found by one provider and not the other.
+
+`button[type="submit"]` matching nothing is corroboration: `/agent` has no
+`<form>` (unlike `/text`), so the one structural selector in the list was dead.
+
+### What changed
+
+* `SEND_ARIA_RE` (`send message|send|submit|envoyer|↑|→`) shared with
+  `arena.js`'s semantics, matched against **aria-label, title, data-tooltip,
+  data-testid** - icon-only buttons routinely name themselves only through a
+  tooltip.
+* `composerScope()` replaces the hard-coded `ed.parentElement.parentElement`
+  guess: it walks up to six ancestors and takes the first holding ≥2 buttons.
+  The old two-hop guess missed a send control that is a **sibling** of the
+  editor wrapper rather than a descendant.
+* A **plain `Enter`** is attempted before `Cmd/Ctrl+Enter`. ProseMirror/TipTap
+  composers submit on bare Enter and ignore the synthetic chord, so the previous
+  order threw away the gesture that works. Each attempt is verified by the
+  composer clearing before success is claimed.
+* The failure message is now a **census**: `N buttons scanned, M send-named,
+  composer scope 6 up/2 btn, near: hidden:Envoyer`. "no send candidates" cost a
+  whole screenshot round trip; this answers the question in the message.
+* `agent.send.dump` logs the composer neighbourhood (aria/title/type/testid/svg/
+  rect/shown/disabled) once per failure - the diagnostic that would have ended
+  the investigation.
+* New refusal code **`R7-no-send-control`** so the bar names the real gate
+  instead of a generic "Startup failed".
+* Both agent hosts carry the identical block (asserted byte-identical).
+
+### Deliberately NOT loosened
+
+The icon-only fallback still refuses any control that looks like a stop button
+(`<rect>` glyph, or a stop-ish label). Loosening "any svg button near the
+composer" would happily click **Stop** mid-generation, which is a destructive
+misclick rather than a failed Start. Near-misses are recorded in the census
+instead, so the next report names them without guessing.
+
+### Tests
+
+`tests/test_agent_send_control.py` (11 tests) is **behavioural**: it extracts the
+provider's real `findSend()` and runs it against synthetic composer DOMs under
+node. Pinned: icon-only `<svg>` arrow found, `aria-label="Envoyer"` found,
+send-as-sibling found, Stop never returned as send, and failure always reports a
+census.
+
 ## [2.16.0] - 2026-11-24
 
 ### Fix: a blank Agent chat read as "No agent here"

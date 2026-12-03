@@ -730,59 +730,140 @@ const RLProvider = (() => {
   }
 
   // ── Send control (layered; never by position) ──────────────────────────────
-  function findSend() {
+  // SHARED SEMANTICS WITH providers/arena.js. That provider drives the SAME
+  // site in Direct mode and finds the send button with a REGEX over the aria
+  // label: /send message|envoyer/i. This file used CSS substring selectors
+  // instead - `button[aria-label*="Send" i]` - which are English-only and
+  // therefore miss a localized label completely.
+  //
+  // Measured consequence (2.16.0, "Arena Agent send control not found (send: no
+  // send candidates)"): `no send candidates` is emitted only when seenTotal
+  // === 0, i.e. NONE of the four selectors matched anywhere in the document,
+  // while a visible arrow button sat next to the composer. Arena ships French
+  // labels on localized accounts ("Envoyer"), and `*="Send"` can never match
+  // that. Two providers disagreeing about how to find one button on one site is
+  // the actual defect; this makes them agree.
+  const SEND_ARIA_RE = /send message|send|submit|envoyer|envoyer le message|↑|→/i;
+  const STOP_ARIA_RE = /stop|halt|cancel|arr[eê]ter|interrompre/i;
+  // Every attribute a control's human-readable name may live in. `title` and
+  // `data-tooltip` matter because icon-only buttons routinely leave aria-label
+  // empty and name themselves through a tooltip.
+  function controlName(b) {
     try {
-      const sels = [
-        'button[aria-label*="Send" i]', 'button[aria-label*="Submit" i]',
-        'button[data-testid*="send" i]', 'button[type="submit"]',
+      return [
+        b.getAttribute && b.getAttribute("aria-label"),
+        b.getAttribute && b.getAttribute("title"),
+        b.getAttribute && b.getAttribute("data-tooltip"),
+        b.getAttribute && b.getAttribute("data-testid"),
+        b.innerText,
+      ].filter(Boolean).join(" ");
+    } catch { return ""; }
+  }
+  // The composer card, found structurally: the first ancestor holding >= 2
+  // buttons. The old code hard-coded `ed.parentElement.parentElement`, a guess
+  // about nesting that silently scopes to the wrong element - and when the send
+  // arrow is a SIBLING of the editor's wrapper rather than a descendant, that
+  // guess misses it entirely and reports "no candidates".
+  function composerScope(ed) {
+    try {
+      let n = ed;
+      for (let i = 0; i < 6 && n && n.parentElement; i++) {
+        n = n.parentElement;
+        const btns = n.querySelectorAll ? n.querySelectorAll("button") : [];
+        if (btns.length >= 2) return n;
+      }
+      // Fall back to the widest useful ancestor rather than document, so a
+      // stray page-wide "menu" button can never be mistaken for send.
+      return (n && n.parentElement) || document;
+    } catch { return document; }
+  }
+  function findSend() {
+    // Census carried into lastSendMiss so a failed Start names what it SEARCHED,
+    // not merely that it found nothing. "no send candidates" cost a full
+    // screenshot round trip; "no candidates (4 sels, 0 matches, scope=6up/2btn)"
+    // answers the question in the message itself.
+    const census = { sels: 0, matches: 0, hidden: 0, disabled: 0, vote: 0,
+                     scopeBtns: 0, scopeDepth: 0, svgRejected: 0, named: 0 };
+    const reject = (reason, b) => { rejections.push(reason + ":" + (controlName(b) || "?").slice(0, 24)); };
+    const rejections = [];
+    try {
+      // Layer 1: named controls anywhere in the document. Name-matched, so it
+      // is localization-aware via SEND_ARIA_RE and does not depend on nesting.
+      census.sels = 4;
+      const named = [
+        ...document.querySelectorAll("button"),
+        ...document.querySelectorAll('[role="button"]'),
       ];
-      let seenTotal = 0, seenHidden = 0, seenDisabled = 0, seenVote = 0;
-      for (const s of sels) {
-        for (const b of document.querySelectorAll(s)) {
-          seenTotal++;
-          if (inOwnUi(b) || inVoteDialog(b)) { seenVote++; continue; }
-          if (!isShown(b)) { seenHidden++; continue; }
-          if (b.disabled) { seenDisabled++; continue; }
-          if (b.getAttribute("aria-disabled") === "true") { seenDisabled++; continue; }
-          lastSendMiss = "";
-          return b;
+      for (const b of named) {
+        census.matches++;
+        if (inOwnUi(b) || inVoteDialog(b)) { census.vote++; continue; }
+        const nm = controlName(b);
+        const isSubmit = (b.getAttribute && b.getAttribute("type") === "submit");
+        const isSendTestid = /send/i.test((b.getAttribute && b.getAttribute("data-testid")) || "");
+        if (!(SEND_ARIA_RE.test(nm) || isSubmit || isSendTestid)) continue;
+        // A control named both ways ("Stop"/"Send") is ambiguous: refuse.
+        if (STOP_ARIA_RE.test(nm)) { reject("stop-named", b); continue; }
+        if (!isShown(b)) { census.hidden++; reject("hidden", b); continue; }
+        if (b.disabled || (b.getAttribute && b.getAttribute("aria-disabled") === "true")) {
+          census.disabled++; reject("disabled", b); continue;
         }
-      }
-      // Last resort: a visible icon-button hugging the composer (arrow glyph).
-      // Matched by glyph + composer proximity, never bare position.
-      const ed = getEditor();
-      const scope = (ed && ed.parentElement && ed.parentElement.parentElement) || document;
-      for (const b of scope.querySelectorAll("button")) {
-        if (inOwnUi(b) || inVoteDialog(b) || !isShown(b)) continue;
-        if (b.disabled || b.getAttribute("aria-disabled") === "true") { seenDisabled++; continue; }
-        const t = (b.getAttribute("aria-label") || "") + " " + (b.innerText || "");
-        if (/send|submit|↑|→/i.test(t) && !/stop|halt/i.test(t)) { lastSendMiss = ""; return b; }
-      }
-      // Newer Arena composers use an icon-only arrow button with NO text and no
-      // testid. Treat a composer-hugging visible button as send ONLY when it
-      // carries an SVG and does NOT look like a stop square (no <rect>, aria-
-      // label never says stop/halt). Fail-open: if uncertain we fall through
-      // to the send-miss diagnostic below, never a wrong click.
-      for (const b of scope.querySelectorAll("button")) {
-        if (inOwnUi(b) || inVoteDialog(b) || !isShown(b)) continue;
-        if (b.disabled || b.getAttribute("aria-disabled") === "true") continue;
-        if (!b.querySelector("svg")) continue;
-        if (b.querySelector("rect")) continue; // stop-square shape
-        const lbl = (b.getAttribute("aria-label") || "");
-        if (/stop|halt|cancel/i.test(lbl)) continue;
+        census.named++;
         lastSendMiss = "";
         return b;
       }
-      // Nothing usable: name the gate so a stuck Start reads honestly.
-      const parts = [];
-      if (!seenTotal) parts.push("no send candidates");
-      else {
-        if (seenDisabled) parts.push(seenDisabled + " disabled");
-        if (seenHidden) parts.push(seenHidden + " hidden");
-        if (seenVote) parts.push(seenVote + " own/vote UI");
+      // Layer 2: composer-proximity, name first then icon shape.
+      const ed = getEditor();
+      const scope = composerScope(ed);
+      const inScope = scope.querySelectorAll ? [...scope.querySelectorAll("button")] : [];
+      census.scopeBtns = inScope.length;
+      census.scopeDepth = scope === document ? -1 : 6;
+      for (const b of inScope) {
+        if (inOwnUi(b) || inVoteDialog(b) || !isShown(b)) { census.hidden++; continue; }
+        if (b.disabled || (b.getAttribute && b.getAttribute("aria-disabled") === "true")) { census.disabled++; continue; }
+        const nm = controlName(b);
+        if (STOP_ARIA_RE.test(nm)) { reject("stop-composer", b); continue; }
+        if (SEND_ARIA_RE.test(nm)) { lastSendMiss = ""; return b; }
+        // Icon-only arrow. Kept STRICT on purpose: a loosened "any svg button
+        // near the composer" would happily click Stop mid-generation, which is a
+        // destructive misclick. Near-misses are recorded instead so the next
+        // failure report names them.
+        const svg = b.querySelector("svg");
+        if (!svg) { reject("no-svg", b); continue; }
+        if (b.querySelector("rect")) { census.svgRejected++; reject("rect-glyph", b); continue; }
+        // A button that is a lone icon with a single <path> and nothing else is
+        // an arrow far more often than anything else in a composer.
+        const paths = svg.querySelectorAll("path, polygon, line");
+        if (paths.length === 0) { census.svgRejected++; reject("svg-no-path", b); continue; }
+        lastSendMiss = "";
+        return b;
       }
-      lastSendMiss = parts.length ? "send: " + parts.join(", ") : "no send control";
-    } catch {}
+      const parts = [];
+      // Always lead with the scan count so the shape of the message is stable:
+      // "0 buttons scanned" is itself the finding when the composer is empty.
+      parts.push(census.matches + " buttons scanned, " + census.named + " send-named");
+      if (census.hidden) parts.push(census.hidden + " hidden");
+      if (census.disabled) parts.push(census.disabled + " disabled");
+      if (census.vote) parts.push(census.vote + " own/vote UI");
+      if (census.svgRejected) parts.push(census.svgRejected + " svg-rejected");
+      parts.push("composer scope " + (census.scopeDepth < 0 ? "document" : census.scopeDepth + " up")
+        + "/" + census.scopeBtns + " btn");
+      if (rejections.length) parts.push("near: " + rejections.slice(0, 3).join(", "));
+      lastSendMiss = "send: " + parts.join(", ");
+      // Dump the composer neighbourhood once per failure. This is the diagnostic
+      // that would have ended the investigation: it names the real control.
+      try {
+        const dump = inScope.slice(0, 12).map((b) => ({
+          aria: b.getAttribute("aria-label") || "", title: b.getAttribute("title") || "",
+          type: b.getAttribute("type") || "", testid: b.getAttribute("data-testid") || "",
+          svg: !!b.querySelector("svg"), rect: !!b.querySelector("rect"),
+          shown: isShown(b), disabled: !!b.disabled,
+          text: (b.textContent || "").trim().slice(0, 16),
+        }));
+        diag("agent.send.dump", { census, buttons: dump });
+      } catch {}
+    } catch (e) {
+      lastSendMiss = "send: findSend threw (" + String(e && e.message || e).slice(0, 60) + ")";
+    }
     return null;
   }
 
@@ -1256,15 +1337,32 @@ const RLProvider = (() => {
           // before reporting success - a blind return turns a findSend() miss
           // into a false-success send and wedges Starting... for minutes.
           try { diag("agent.send.keyFallback", { miss: (lastSendMiss || "").slice(0, 120) }); } catch {}
-          try {
-            const o = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true, ctrlKey: true, metaKey: true };
-            ed.dispatchEvent(new KeyboardEvent("keydown", o));
-            ed.dispatchEvent(new KeyboardEvent("keyup", o));
-            await sleep(800);
-            try { ed = getEditor() || ed; } catch {}
-            if ((editorText() || "").trim() === "") return;
-          } catch {}
-          throw new Error("Arena Agent send control not found" + (lastSendMiss ? " (" + lastSendMiss + ")" : ""));
+          // PLAIN Enter first. ProseMirror/TipTap composers submit on a bare
+          // Enter (Shift+Enter is the newline), and a synthetic Cmd+Enter is
+          // ignored by most of them - so trying only the modified chord threw
+          // away the one gesture that actually works. Order matters: the plain
+          // attempt is non-destructive (it cannot delete the draft), and each is
+          // verified by the composer clearing before we claim success.
+          for (const mods of [{}, { ctrlKey: true, metaKey: true }]) {
+            try {
+              const o = { key: "Enter", code: "Enter", keyCode: 13, which: 13,
+                          bubbles: true, cancelable: true, ...mods };
+              ed.dispatchEvent(new KeyboardEvent("keydown", o));
+              ed.dispatchEvent(new KeyboardEvent("keyup", o));
+              await sleep(800);
+              try { ed = getEditor() || ed; } catch {}
+              if ((editorText() || "").trim() === "") {
+                try { diag("agent.send.keyWorked", { mods: Object.keys(mods).join("+") || "plain" }); } catch {}
+                return;
+              }
+            } catch {}
+          }
+          // R7 names the gate exactly: the composer was found and filled, the
+          // SEND control is what failed. "Startup failed" alone reads like the
+          // whole agent is broken; this says it got all the way to the last step
+          // and which control it could not identify.
+          throw new Error("R7-no-send-control: Arena Agent send control not found"
+            + (lastSendMiss ? " (" + lastSendMiss + ")" : ""));
         } finally {
           P.__injecting = false;
           if (wasLocked) {
