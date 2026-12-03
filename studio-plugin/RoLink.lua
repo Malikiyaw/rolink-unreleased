@@ -249,16 +249,26 @@ local function sandboxRun(code:string): (boolean, any, string, string)
   -- forbids varargs outside the vararg function itself (compile error
   -- "Cannot use '...' outside of a vararg function" kills the whole plugin
   -- at load). Pack once, unpack from the upvalue instead.
-  safeEnv.print = function(...)
-    local args = table.pack(...)
-    local parts:{string} = {}
-    for i = 1, args.n do parts[i] = tostring(args[i]) end
-    local line = table.concat(parts, "\t")
-    table.insert(captured, line)
-    pcall(function() (oldPrint :: any)(table.unpack(args, 1, args.n)) end)
+  -- `warn` is captured too: models reach for warn() on the error path exactly
+  -- as often as print() on the happy path, and the output channel used to
+  -- come back empty whenever a snippet only warned. Both stream to the real
+  -- console as well, so the user still sees them.
+  local function capture(prefix: string, sink: any)
+    return function(...)
+      local args = table.pack(...)
+      local parts:{string} = {}
+      for i = 1, args.n do parts[i] = tostring(args[i]) end
+      local line = table.concat(parts, "\t")
+      table.insert(captured, (prefix ~= "" and (prefix .. " " .. line)) or line)
+      pcall(function() (sink :: any)(table.unpack(args, 1, args.n)) end)
+    end
   end
+  safeEnv.print = capture("", oldPrint)
+  local oldWarn = safeEnv.warn
+  safeEnv.warn = capture("[warn]", oldWarn)
   local function finish(ok:boolean, val:any, used:string?): (boolean, any, string, string)
     safeEnv.print = oldPrint
+    safeEnv.warn = oldWarn
     return ok, val, table.concat(captured, "\n"):sub(1, 4000), used or "unknown"
   end
   local cok, cfn, loader, kind = compileChunk("RoLink", code)
@@ -275,15 +285,23 @@ local function sandboxRun(code:string): (boolean, any, string, string)
     if not envOk then
       return finish(false, tostring(envErr), "none")
     end
-    local okRun, a, b = pcall(runWithDeadline, res, code)
-    local ok2: boolean? = nil
-    local ret: any = nil
-    if okRun then
-      ok2 = a :: any
-      ret = b
-    else
-      return finish(false, tostring(a) .. " [code: " .. code:gsub("%s+", " "):sub(1, 120) .. "]" .. errLineCtx(code, tostring(a)), loader)
+    -- UNPACK, never destructure. `pcall(runWithDeadline, ...)` PREPENDS its own
+    -- success boolean, so the tuple arrives one slot to the right of where the
+    -- named form expects it:
+    --     pcall(runWithDeadline, f) -> [pcall_ok, okRun, a, b]
+    -- The old `local okRun, a, b = pcall(...)` therefore bound a=okRun and
+    -- b=a, and `ret=b` became runBudgeted's own `true` on every successful
+    -- run. execute_luau reported `returned:true` for `return "hello"`,
+    -- `return 42` and `return {..}` alike - the real value sat in a fourth
+    -- slot nothing read. Reproduced in a plain Lua runtime.
+    local packed = table.pack(pcall(runWithDeadline, res, code))
+    local okRun = packed[1]
+    if not okRun then
+      local crash = tostring(packed[2])
+      return finish(false, crash .. " [code: " .. code:gsub("%s+", " "):sub(1, 120) .. "]" .. errLineCtx(code, crash), loader)
     end
+    local ok2 = packed[2]
+    local ret = packed[3]
     if ok2 then return finish(true, ret, loader) end
     local err=tostring(ret); local healed=code
     if err:find("expected") or err:find("unfinished") then healed=balanceParens(healed); healed=healMissingEnds(healed) end
@@ -292,8 +310,8 @@ local function sandboxRun(code:string): (boolean, any, string, string)
       local hok, hfn, hloader = compileChunk("RoLinkHeal", healed)
       if hok and type(hfn) == "function" then
         applyEnv(hfn)
-        local hOk, hA, hB = pcall(runWithDeadline, hfn, healed)
-        if hOk and (hA :: any) then return finish(true, hB, hloader) end
+        local hPacked = table.pack(pcall(runWithDeadline, hfn, healed))
+        if hPacked[1] and (hPacked[2] :: any) then return finish(true, hPacked[3], hloader) end
       end
     end
     -- Error context: the model only sees a line number otherwise. Attach the
@@ -1976,14 +1994,6 @@ local function createMotionAnimation(args:{ [string]: any }): { [string]: any }
   made.animationId = tostring(animationId)
   made.path = sequence:GetFullName()
   sequence:SetAttribute("RoLinkMotionAnimation", name)
-  rlManifestWrite(name, {
-    schema = RL_MANIFEST_SCHEMA,
-    name = name,
-    sequencePath = sequence:GetFullName(),
-    targetPath = config.targetPath,
-    createdAt = tostring(os.date("!%Y-%m-%dT%H:%M:%SZ")),
-    source = "create_motion_animation",
-  })
   local playback = tostring(args.playback or "server")
   if playback ~= "server" and playback ~= "client" then
     error("playback must be server or client")
@@ -1997,6 +2007,18 @@ local function createMotionAnimation(args:{ [string]: any }): { [string]: any }
     state = (state ~= "") and state or nil, priority = priority, fadeIn = fadeIn, fadeOut = fadeOut,
     customCurves = Motion.motionCustomCurves(args.keyframes or {}),
   }
+  -- The manifest write must come AFTER `config` exists. It sat above this
+  -- declaration, so `config.targetPath` resolved to a missing global and
+  -- indexing it threw "attempt to index nil with 'targetPath'" (reported at
+  -- line 1983). Use-before-declaration, the 2.11.3 class, third occurrence.
+  rlManifestWrite(name, {
+    schema = RL_MANIFEST_SCHEMA,
+    name = name,
+    sequencePath = sequence:GetFullName(),
+    targetPath = config.targetPath,
+    createdAt = tostring(os.date("!%Y-%m-%dT%H:%M:%SZ")),
+    source = "create_motion_animation",
+  })
   local folder = Instance.new("Folder")
   folder.Name = name
   if config.state ~= nil then folder:SetAttribute("RoLinkControllerState", config.state) end

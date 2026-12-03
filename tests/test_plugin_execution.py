@@ -418,8 +418,12 @@ class PluginExecutionTest(unittest.TestCase):
         for pin in ("function compileChunk", 'loader_unavailable',
                     '"loadstring", nil', "for ANY code"):
             self.assertIn(pin, src)
-        # print() captured into output.
-        for pin in ("oldPrint", "captured", "safeEnv.print = function"):
+        # print() AND warn() are captured into `output`. Pinned by behaviour
+        # shape, not by one exact line: the capture used to be a single
+        # `safeEnv.print = function` assignment, which left warn() uncaptured
+        # so a snippet that only warned returned an empty output channel.
+        for pin in ("oldPrint", "captured", "safeEnv.print = capture(",
+                    "safeEnv.warn = capture(", "oldWarn", 'capture("[warn]", oldWarn)'):
             self.assertIn(pin, src)
 
     def test_toolbugfix_exact_first_paths(self):
