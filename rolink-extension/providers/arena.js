@@ -694,11 +694,37 @@ const RLProvider = (() => {
   // active button carries a literal `bg-surface-tertiary` class, absent when
   // idle - the OTHER `hover:bg-*` classes always present don't match this
   // substring check). Detection fails CLOSED for safety only on a positive match.
+  // A SEPARATE APP, not a mode. These routes are declared in manifest.json as
+  // their own content-script entries (agent.js / lmarena-agent.js) and are
+  // exclude_matches'd away from this file. That works on a COLD LOAD only:
+  // Chrome evaluates `matches` once, at injection. Arena is a single-page app,
+  // so clicking into /agent never re-evaluates them - this provider stays
+  // resident and agent.js is never injected for the life of the tab.
+  //
+  // The visible symptom was this file's generic "Switch the mode dropdown to
+  // Direct" warning rendering ON arena.ai/agent, telling the user to leave the
+  // one page where Agent mode is the only mode. Listing the routes here means
+  // the mismatch is detected even when the manifest could not act on it, and
+  // the bar says the true thing (reload to load the right provider).
+  const SEPARATE_APP_ROUTES = [
+    { route: /^\/agent(\/|$)/, app: "Agent Mode", provider: "agent.js" },
+    { route: /^\/work(\/|$)/, app: "Agent Mode", provider: "agent.js" },
+  ];
+
   const UNSUPPORTED_MODES = [
     { route: /^\/code\//, aria: "Code", label: "Build Apps", tip: "the <b>Code</b> button" },
     { route: /^\/search\//, aria: "Search", label: "Web Search", tip: "the <b>Search</b> (globe) button" },
     { route: /^\/image\//, aria: "Image", label: "Generate Image", tip: "the <b>Image</b> button" },
   ];
+  // The separate-app route this tab is on (null when not on one). Checked
+  // FIRST, ahead of the mode lookups: on /agent the mode dropdown legitimately
+  // reads "Agent", which is not an unsupported MODE - it is a different app.
+  function activeSeparateApp() {
+    for (const a of SEPARATE_APP_ROUTES) {
+      if (a.route.test(location.pathname)) return a;
+    }
+    return null;
+  }
   function activeUnsupportedMode() {
     for (const m of UNSUPPORTED_MODES) {
       if (m.route.test(location.pathname)) return m;
@@ -714,6 +740,11 @@ const RLProvider = (() => {
   // True unless we POSITIVELY detect an unsupported mode (Battle / Side by Side)
   // or one of the composer's Build Apps / Web Search / Generate Image modes.
   const isSupportedMode = () => {
+    // On /agent or /work this provider is simply the wrong one - the page is a
+    // different app, and every DOM assumption here (a <form>, an <ol> message
+    // list, getEditor()) is void. Reporting "unsupported" is what drives the
+    // truthful warning below instead of a bogus mode complaint.
+    if (activeSeparateApp()) return false;
     if (activeUnsupportedMode()) return false;
     const m = currentMode();
     return m === null || SUPPORTED_MODES.has(m);
@@ -737,6 +768,11 @@ const RLProvider = (() => {
     return false;
   }
   async function restoreDirectOnce() {
+    // Never fight the user's app choice. On /agent or /work there is no Direct
+    // option to restore - the dropdown belongs to a different app, and clicking
+    // it here would drag the user OUT of Agent Mode on the one page where they
+    // deliberately chose it.
+    if (activeSeparateApp()) return;
     if (activeUnsupportedMode()) return; // Build Apps / Search / Image route - leave alone
     let combo = null;
     for (let i = 0; i < 60 && !combo; i++) { // up to ~15s for post-login load
@@ -758,6 +794,17 @@ const RLProvider = (() => {
   // DOM reskin never nags on the supported default). The core turns this into a
   // red warning state and disables Start until the user switches to Direct.
   function modeWarning() {
+    const sep = activeSeparateApp();
+    if (sep) {
+      // The honest message. This tab is on the Agent app but is running the
+      // plain-chat provider, because Arena navigated here client-side and the
+      // manifest's content-script `matches` were decided at injection time.
+      // Reloading re-runs injection and loads agent.js, which is the only fix
+      // available from inside the page.
+      return `<b>${sep.app}</b> needs one reload - this tab is still running the ` +
+        `plain-chat provider (Arena is a single-page app, so navigating here did ` +
+        `not load <b>${sep.provider}</b>). <a href="#" class="rl-reload-app">Reload to load Agent Mode</a>`;
+    }
     const um = activeUnsupportedMode();
     if (um)
       return `Turn off <b>${um.label}</b> (${um.tip} in the composer) - ` +
@@ -1050,6 +1097,7 @@ const RLProvider = (() => {
     setInputLock, typeAndSend, stopGeneration,
     isGenerating, isBusyNow, isHardGenerating,
     enforceComposer, ensureComposerReady, modeWarning, captchaPresent, overlayBlocking,
+    activeSeparateApp,
     turnHalted, findContinueBtn, clickContinueBtn,
     scanError, isTooLongMsg, isBusyMsg,
     // actions
