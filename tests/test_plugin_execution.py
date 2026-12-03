@@ -896,7 +896,7 @@ class PluginExecutionTest(unittest.TestCase):
         # glance. The documented `RoLink 2.11.2 loaded` prefix must survive.
         with open(os.path.join(ROOT, "studio-plugin", "RoLink.lua"), encoding="utf-8") as f:
             src = f.read()
-        self.assertIn("RoLink 2.13.0 loaded [repo copy]", src)
+        self.assertIn("RoLink 2.14.0 loaded [repo copy]", src)
 
     def test_installed_plugin_state(self):
         import tempfile
