@@ -1,10 +1,14 @@
-# RoLink 2.16.0 — AI → Roblox Studio
+# RoLink 2.17.0 — AI → Roblox Studio
 
 **Turn ChatGPT, DeepSeek, Gemini, Kimi, GLM, Qwen, Arena, Arena Agent, Meta AI, Claude, HF Chat, or Dola into a Roblox Studio agent.** Browser extension + local bridge + MCP. Download through GitHub, no build needed.
 
 > 🌐 Free alternative for building Roblox games with AI.
 
 Thirteen providers: **DeepSeek** (recommended), **ChatGPT**, **Gemini**, **Kimi** (`kimi.ai`), **GLM** (`chat.z.ai`), **Qwen** (`chat.qwen.ai`), **Arena** (`arena.ai`, Direct mode), **Arena Agent** (`arena.ai/agent`, supervised, work in progress — not fully working yet), **LMArena Agent** (`lmarena.ai/agent`, supervised, work in progress), **Meta AI**, **Claude** (`claude.ai`, supported), **HF Chat** (`huggingface.co/chat`, fresh support, login required), **Dola** (`dola.com`, work in progress — not usable yet, text-only). Pi (`pi.ai`) is unsupported — its abuse filters escalate to account bans; do not use RoLink there. Images off on ChatGPT free tier (separate quota); Gemini/Kimi may drop tools in long sessions; Arena chat keep **Direct** mode (Battle / Side-by-Side unsupported); Agent Mode runs supervised — it reads settled output, pauses at human prompts, and never votes for you.
+
+## New in 2.17.0
+
+See [CHANGELOG.md](CHANGELOG.md): **the Agent provider could type the prompt but not press Send.** 2.16.0 fixed empty-chat detection, so Start finally ran — and stopped at the last step with *"Arena Agent send control not found (send: no send candidates)"* while `editor=true` and `turns=1u/0a` proved the bootstrap had landed. `no send candidates` is emitted only when NONE of the four selectors matched **anywhere in the document**: they were English-only (`aria-label*="Send"`), and `arena.js` — driving the *same site* in Direct mode, where send works — uses `/send message|envoyer/i` instead. A localized `aria-label="Envoyer"` was invisible to one provider and obvious to the other. `button[type="submit"]` matched nothing because `/agent` has no `<form>`, so the one structural selector was dead by design. Now: the label regex is shared with `arena.js` and matched against aria-label, title **and** data-tooltip; the composer scope walks up to six ancestors instead of guessing two; a **plain `Enter`** is tried before the synthetic `Cmd+Enter` (ProseMirror submits on bare Enter and ignores the chord); and a failure reports a *census* — `N buttons scanned, M send-named, composer scope 6 up/2 btn, near: hidden:Envoyer` — plus a `agent.send.dump` of the composer neighbourhood. New `R7-no-send-control` names the real gate. The stop-button guard was deliberately **not** loosened: clicking Stop mid-generation is worse than a failed Start, so near-misses are logged instead of guessed.
 
 ## New in 2.16.0
 
