@@ -78,6 +78,79 @@
   }
   P.init({ diag });
 
+  // ── SPA route watcher ──────────────────────────────────────────────────────
+  // Chrome decides which content scripts to inject ONCE, from manifest
+  // `matches`, when the document loads. A single-page app never reloads, so
+  // navigating within it never re-evaluates those patterns: whatever provider
+  // was injected on the first page stays resident for the life of the tab.
+  //
+  // Arena is an SPA with two content-script entries:
+  //   arena.ai/*          -> providers/arena.js   (plain chat)
+  //   arena.ai/agent*     -> providers/agent.js   (the Agent app)
+  // Arriving at /agent by CLICKING (the normal path) therefore leaves arena.js
+  // resident and agent.js never loads. The bar then renders the plain-chat
+  // provider's own warning on the Agent page, which is how this presented:
+  // "Switch the mode dropdown to Direct" shown ON arena.ai/agent, telling the
+  // user to leave the one page where Agent mode is the only mode.
+  //
+  // The provider now reports the mismatch itself (P.activeSeparateApp). What
+  // this watcher adds is (a) the RELOAD the user needs, offered automatically
+  // when it is safe, and (b) a diag breadcrumb so the mismatch is provable from
+  // a screenshot instead of inferred. It deliberately never reloads mid-session
+  // (A.started / A.running): dropping a live agent loop to fix a route is worse
+  // than the bug.
+  {
+    let lastPath = location.pathname;
+    let reloadArmed = false;
+    const mismatched = () => {
+      try { return typeof P.activeSeparateApp === "function" ? P.activeSeparateApp() : null; }
+      catch { return null; }
+    };
+    const evaluate = (why) => {
+      const path = location.pathname;
+      if (path !== lastPath) {
+        lastPath = path;
+        diag("spa.route", { path, provider: P.id, why });
+      }
+      const sep = mismatched();
+      if (!sep) { reloadArmed = false; return; }
+      // One breadcrumb per arming, never per tick (this runs on a timer).
+      if (!reloadArmed) {
+        reloadArmed = true;
+        diag("spa.provider_mismatch", {
+          path, provider: P.id, wanted: sep.provider, app: sep.app,
+          note: "route needs a different content script; manifest matches are "
+              + "evaluated at load time only, so a reload is required",
+        });
+      }
+      // Auto-reload only in standby: a live session must never be torn down.
+      if (A.started || A.starting || A.running) return;
+      const key = "rl_reloaded_for:" + path;
+      try {
+        if (sessionStorage.getItem(key)) return; // one reload per route, ever
+        sessionStorage.setItem(key, "1");
+      } catch { return; } // no storage: do not auto-reload, the bar tells the user
+      diag("spa.reload", { path, wanted: sep.provider });
+      try { location.reload(); } catch {}
+    };
+    // Hook the history API so the check is immediate, plus a slow timer as a
+    // safety net for navigation the app performs some other way.
+    try {
+      for (const fn of ["pushState", "replaceState"]) {
+        const orig = history[fn];
+        if (typeof orig !== "function") continue;
+        history[fn] = function () {
+          const r = orig.apply(this, arguments);
+          try { evaluate(fn); } catch {}
+          return r;
+        };
+      }
+    } catch {}
+    try { window.addEventListener("popstate", () => { try { evaluate("popstate"); } catch {} }); } catch {}
+    setInterval(() => { try { evaluate("timer"); } catch {} }, 1500);
+    try { evaluate("boot"); } catch {}
+  }
+
   // ── [TRACE] Main-thread stall detector ─────────────────────────────────────
   // The reported bug ("tools spin 15-20s, the chip timer stops rising") can only
   // be a SYNCHRONOUS block of the page's main thread: an async bridge/network wait
@@ -3224,7 +3297,7 @@
       document.documentElement.classList.add(`rl-site-${P.id}`);
       // Build beacon (see RL_BUILD): inspectable without a console.
       try { document.documentElement.dataset.rlBuild = RL_BUILD; } catch {}
-      if (brandEl) brandEl.title = `RoLink ${EXT_VERSION} (build ${RL_BUILD})`;
+      if (brandEl) brandEl.title = `RoLink ${EXT_VERSION} (build ${RL_BUILD}) · provider: ${P.id} · ${location.pathname}`;
 
       // stopPropagation: our clicks must never reach the site's own handlers -
       // on agent UIs a bubbled click inside the composer region can fire an
@@ -3875,6 +3948,14 @@
       bar.classList.remove("tone-standby", "tone-active", "tone-warn", "tone-noagent", "tone-starting");
       bar.classList.add(`tone-${toneClass}`);
       stateEl.innerHTML = indicator + `<span class="rl-state-txt">${msg}</span>`;
+      // The reload affordance inside a provider warning (currently the SPA
+      // provider-mismatch case). Bound per render because innerHTML replaced
+      // the node; the click is a plain reload, which re-runs content-script
+      // injection and therefore loads the provider this route actually needs.
+      try {
+        const rl = stateEl.querySelector(".rl-reload-app");
+        if (rl) rl.addEventListener("click", (ev) => { ev.preventDefault(); location.reload(); });
+      } catch {}
       stateEl.classList.toggle("rl-state-warn", warn);
       actionBtn.textContent = label;
       actionBtn.dataset.kind = kind;

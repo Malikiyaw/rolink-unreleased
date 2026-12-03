@@ -1,10 +1,14 @@
-# RoLink 2.14.0 — AI → Roblox Studio
+# RoLink 2.15.0 — AI → Roblox Studio
 
 **Turn ChatGPT, DeepSeek, Gemini, Kimi, GLM, Qwen, Arena, Arena Agent, Meta AI, Claude, HF Chat, or Dola into a Roblox Studio agent.** Browser extension + local bridge + MCP. Download through GitHub, no build needed.
 
 > 🌐 Free alternative for building Roblox games with AI.
 
 Thirteen providers: **DeepSeek** (recommended), **ChatGPT**, **Gemini**, **Kimi** (`kimi.ai`), **GLM** (`chat.z.ai`), **Qwen** (`chat.qwen.ai`), **Arena** (`arena.ai`, Direct mode), **Arena Agent** (`arena.ai/agent`, supervised, work in progress — not fully working yet), **LMArena Agent** (`lmarena.ai/agent`, supervised, work in progress), **Meta AI**, **Claude** (`claude.ai`, supported), **HF Chat** (`huggingface.co/chat`, fresh support, login required), **Dola** (`dola.com`, work in progress — not usable yet, text-only). Pi (`pi.ai`) is unsupported — its abuse filters escalate to account bans; do not use RoLink there. Images off on ChatGPT free tier (separate quota); Gemini/Kimi may drop tools in long sessions; Arena chat keep **Direct** mode (Battle / Side-by-Side unsupported); Agent Mode runs supervised — it reads settled output, pauses at human prompts, and never votes for you.
+
+## New in 2.15.0
+
+See [CHANGELOG.md](CHANGELOG.md): **agent mode was running the wrong provider, and had been all along.** Arena is a single-page app with two content-script entries — `arena.ai/*` → `providers/arena.js` (plain chat) and `arena.ai/agent*` → `providers/agent.js`. Chrome evaluates manifest `matches` **once, when the document loads**; an SPA never reloads, so clicking into `/agent` left the plain-chat provider resident and `agent.js` was never injected. The proof was on screen: on `arena.ai/agent` the bar said *"Switch the mode dropdown to Direct… for supervised Agent Mode, open arena.ai/agent instead"* — telling you to leave Agent Mode for the page you were on. Every agent-mode fix so far went into a file that was not running, which is why "still not working" kept surviving. Now: the plain-chat provider detects the Agent route and says the truthful thing with a one-click reload; `core/main.js` wraps `pushState`/`replaceState` and observes `popstate`, reloading **once per route** and **never mid-session**; a new `core/spa-route-guard.js` covers LMArena, where arriving from plain chat injected *nothing* and no bar appeared at all. The brand tooltip now names the running provider and pathname, so a screenshot answers what three rounds of bug reports could not.
 
 ## New in 2.14.0
 

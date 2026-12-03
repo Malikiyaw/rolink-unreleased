@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "RoLink Free \u00d7 Roblox Studio Agent",
-  "version": "2.14.0",
+  "version": "2.15.0",
   "description": "Turn ChatGPT, DeepSeek, Gemini, Kimi, GLM, Qwen, Arena or Meta AI into a Roblox Studio agent that drives Studio through a local bridge.",
   "permissions": [
     "storage"
@@ -168,7 +168,8 @@
         "core/parser.js",
         "providers/arena.js",
         "ui/build-panel.js",
-        "core/main.js"
+        "core/main.js",
+        "core/spa-route-guard.js"
       ],
       "css": [
         "overlay.css"
@@ -188,7 +189,8 @@
         "providers/generic.js",
         "providers/agent.js",
         "ui/build-panel.js",
-        "core/main.js"
+        "core/main.js",
+        "core/spa-route-guard.js"
       ],
       "css": [
         "overlay.css"
@@ -207,7 +209,8 @@
         "providers/generic.js",
         "providers/lmarena-agent.js",
         "ui/build-panel.js",
-        "core/main.js"
+        "core/main.js",
+        "core/spa-route-guard.js"
       ],
       "css": [
         "overlay.css"

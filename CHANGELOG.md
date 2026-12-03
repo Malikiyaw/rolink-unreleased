@@ -1,5 +1,83 @@
 # Changelog
 
+## [2.15.0] - 2026-11-24
+
+### Fix: agent mode was running the WRONG PROVIDER (the actual root cause)
+
+Every previous agent-mode fix went into `providers/agent.js`. It was never
+loading. That is why "still not working" kept surviving.
+
+The proof was on screen the whole time: on `arena.ai/agent`, the RoLink bar
+said **"Switch the mode dropdown to Direct - RoLink only works in Direct mode
+here (current: Agent). For supervised Agent Mode, open arena.ai/agent instead."**
+On `arena.ai/agent`. It told the user to leave Agent Mode for the page they were
+already on.
+
+That string is emitted by exactly one function in the codebase, `modeWarning()`
+in `providers/arena.js` - the **plain-chat** provider.
+
+### Root cause: manifest `matches` are evaluated once
+
+Chrome decides which content scripts to inject ONCE, from `manifest.json`
+`matches`, when a document loads. A single-page app never reloads a document, so
+navigating within it never re-evaluates those patterns. Arena declares two
+entries for one SPA:
+
+```
+arena.ai/*      -> providers/arena.js   (plain chat)
+arena.ai/agent* -> providers/agent.js   (the Agent app)
+```
+
+Landing on `arena.ai/text/...` injects `arena.js` (correct). Clicking through to
+`/agent` does **not** reload, so `arena.js` stays resident and `agent.js` is
+never injected - not on the next tick, not for the life of the tab. There was no
+`pushState`, no `popstate`, and no route watcher anywhere in `core/main.js`: the
+mismatch was invisible to the extension by construction.
+
+This also explains why it felt random. **Loading** `/agent` in a fresh tab
+worked. **Navigating** into it did not.
+
+### Why the 2.14.0 fix could not have helped
+
+The collapsed-container extraction fix was correct code in a file that was not
+running. Code in an unloaded script cannot fix anything, and a diagnostic inside
+it (the `orphanBlocks` counter meant to surface exactly this) cannot print. A
+diagnostic that never appears looks identical to a diagnostic that found
+nothing.
+
+### What changed
+
+* `providers/arena.js` gains `SEPARATE_APP_ROUTES` (`/agent`, `/work`), checked
+  **before** the chat-mode guard in both `modeWarning()` and `isSupportedMode()`.
+  On the Agent route it now reports the truth - this tab needs a reload - with a
+  one-click `rl-reload-app` link instead of a bogus mode complaint.
+* `restoreDirectOnce()` no longer runs on the Agent route. It was clicking a
+  dropdown belonging to a different app, i.e. actively dragging the user out of
+  Agent Mode on the one page where they chose it.
+* `core/main.js` gains an **SPA route watcher**: `pushState`/`replaceState` are
+  wrapped, `popstate` is observed, and a slow timer backstops both. On a
+  provider/route mismatch it emits a `spa.provider_mismatch` diag breadcrumb and
+  reloads **once per route** (sessionStorage), and **never** while
+  `A.started || A.starting || A.running` - tearing down a live agent loop to fix
+  a route is worse than the bug.
+* `core/spa-route-guard.js` (new) covers the case the provider check cannot:
+  LMArena declares only `lmarena.ai/agent*`, so arriving there from plain
+  lmarena.ai injected **nothing** and no bar appeared at all. The guard reads
+  `window.RLProvider.id`, and when nothing loaded on a route that needs a
+  provider it reloads once.
+* The brand tooltip now reads
+  `RoLink <ver> (build N) · provider: <id> · <pathname>`, so a screenshot alone
+  identifies which provider is running. Three rounds of "agent mode is broken"
+  could not answer that question.
+
+### New gate
+
+`tests/test_spa_route_routing.py` (15 tests) pins the capability rather than the
+symptom: history hooks exist, `popstate` is observed, the reload is one-per-route
+and never mid-session, the no-provider-loaded case is covered, `/agent` is
+excluded from the broad arena entry, and the literal wrong message is
+unreachable because the separate-app check precedes the mode check.
+
 ## [2.14.0] - 2026-11-24
 
 ### Fix: agent mode read every command, then threw it away
